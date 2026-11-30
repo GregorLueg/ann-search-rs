@@ -104,7 +104,7 @@ impl Default for PipnnParams {
             l_max: 64,
             hash_bits: 12,
             leaf_k: 3,
-            c_max: 1024,
+            c_max: 512,
             c_min: 128,
             leader_frac: 0.01,
             leader_cap: 1000,
