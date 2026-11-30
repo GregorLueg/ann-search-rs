@@ -367,6 +367,34 @@ fn prepare<T: AnnSearchFloat>(
     }
 }
 
+/// Permute rows into RP-tree leaf order, so the graph walks gather from
+/// nearby memory.
+///
+/// ### Params
+///
+/// * `data` - Row-major vectors, permuted in place
+/// * `dim` - Dimensionality
+/// * `seed` - Build seed
+/// * `verbosity` - Prints a timed stage line at `Detailed`
+///
+/// ### Returns
+///
+/// New-to-old id mapping
+fn to_leaf_order<T: AnnSearchFloat>(
+    data: &mut [T],
+    dim: usize,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Vec<u32> {
+    let start = Instant::now();
+    let new_to_old = leaf_order(data, dim, Dist::SquaredEuclidean, seed);
+    permute_rows_in_place(data, dim, &new_to_old);
+    if verbosity.detailed_verbosity() {
+        println!(" Leaf-order row permutation in {:.2?}", start.elapsed());
+    }
+    new_to_old
+}
+
 /// Convert an internal squared Euclidean distance to the reported one.
 ///
 /// ### Params
@@ -945,6 +973,7 @@ where
         let log = BuildLog::new("PiPNN index", verbosity);
         let (mut vectors_flat, n, dim) = data.into_row_major();
         prepare(&mut vectors_flat, dim, metric)?;
+        let original_ids = to_leaf_order(&mut vectors_flat, dim, seed, verbosity);
 
         let mut times = StageTimes::default();
         let res = build_reservoirs(&vectors_flat, n, dim, params, seed as u64, &mut times);
@@ -987,7 +1016,7 @@ where
             graph,
             r: params.r,
             entry,
-            original_ids: (0..n as u32).collect(),
+            original_ids,
         };
         log.finish();
         Ok(index)
@@ -1060,8 +1089,9 @@ where
         } else {
             query
         };
-        let (ids, mut dists) =
+        let (mut ids, mut dists) =
             T::with_search_state(|state| self.search(q, k, ef, self.entry as usize, state));
+        ids.iter_mut().for_each(|id| *id = self.original_ids[*id] as usize);
         dists.iter_mut().for_each(|d| *d = report(*d, self.metric));
         Ok((ids, dists))
     }
@@ -1087,18 +1117,24 @@ where
     ) -> KnnOptionResult<T> {
         let ef = ef_search.unwrap_or(DEFAULT_EF_SEARCH).max(k);
         let progress = QueryProgress::new("PiPNN index", self.n, true, verbosity);
-        let results: Vec<(Vec<usize>, Vec<T>)> = (0..self.n)
+        let internal: Vec<(Vec<usize>, Vec<T>)> = (0..self.n)
             .into_par_iter()
             .map(|i| {
                 let q = &self.vectors_flat[i * self.dim..(i + 1) * self.dim];
-                let (ids, mut dists) =
+                let (mut ids, mut dists) =
                     T::with_search_state(|state| self.search(q, k, ef, i, state));
+                ids.iter_mut().for_each(|id| *id = self.original_ids[*id] as usize);
                 dists.iter_mut().for_each(|d| *d = report(*d, self.metric));
                 progress.tick();
                 (ids, dists)
             })
             .collect();
         progress.finish();
+        // rows come out in stored order; scatter them back to the input order
+        let mut results = vec![(Vec::new(), Vec::new()); self.n];
+        for (i, row) in internal.into_iter().enumerate() {
+            results[self.original_ids[i] as usize] = row;
+        }
         Ok(pack_knn_results(results, return_dist))
     }
 
@@ -1135,16 +1171,9 @@ where
         let (mut vectors_flat, n, dim) = data.into_row_major();
         prepare(&mut vectors_flat, dim, metric)?;
 
-        // Rows go into RP-tree leaf order so the walk's gathers stay local;
-        // the output is mapped back below.
-        let start = Instant::now();
-        let new_to_old = leaf_order(&vectors_flat, dim, Dist::SquaredEuclidean, seed);
-        permute_rows_in_place(&mut vectors_flat, dim, &new_to_old);
-        if verbosity.detailed_verbosity() {
-            println!(" Leaf-order row permutation in {:.2?}", start.elapsed());
-        }
-
-        let rows: Vec<(Vec<u32>, Vec<T>)> = match refine {
+        // Both arms work on rows in leaf order; `new_to_old` maps the output
+        // back below.
+        let (rows, new_to_old): (Vec<(Vec<u32>, Vec<T>)>, Vec<u32>) = match refine {
             PipnnKnnRefine::Beam(ef) => {
                 let index = Self::build(
                     (vectors_flat, n, dim),
@@ -1170,10 +1199,11 @@ where
                     })
                     .collect();
                 log.finish();
-                rows
+                (rows, index.original_ids)
             }
             PipnnKnnRefine::Reservoir(hops) => {
                 let log = BuildLog::new("PiPNN kNN (reservoir)", verbosity);
+                let new_to_old = to_leaf_order(&mut vectors_flat, dim, seed, verbosity);
                 let mut times = StageTimes::default();
                 let res = build_reservoirs(&vectors_flat, n, dim, params, seed as u64, &mut times);
                 let start = Instant::now();
@@ -1183,7 +1213,7 @@ where
                     println!(" Reservoir kNN ({hops} hops) in {:.2?}", start.elapsed());
                 }
                 log.finish();
-                rows
+                (rows, new_to_old)
             }
         };
 
@@ -1347,6 +1377,20 @@ where
 // Tests //
 ///////////
 
+/////////////
+// IndexIo //
+/////////////
+
+#[cfg(feature = "serialise")]
+impl<T> IndexIo for PipnnIndex<T>
+where
+    T: AnnSearchFloat,
+{
+    type Elem = T;
+
+    const KIND: &'static str = "pipnn";
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1430,6 +1474,31 @@ mod tests {
             hit += ids.iter().filter(|x| truth.contains(x)).count();
         }
         let recall = hit as f64 / (200 * k) as f64;
+        assert!(recall > 0.95, "recall {recall}");
+    }
+
+    #[test]
+    fn test_pipnn_self_knn_rows_follow_input_order() {
+        let (n, dim, k) = (4000, 16, 10);
+        let d = data(n, dim, 2);
+        let idx = PipnnIndex::build(
+            (d.clone(), n, dim),
+            Dist::SquaredEuclidean,
+            &small_params(),
+            7,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+        // the build permutes rows, so this only holds if the output is mapped back
+        assert!(idx.original_ids.iter().enumerate().any(|(i, &o)| i != o as usize));
+        let (rows, _) = idx.generate_knn(k, Some(100), false, Verbosity::Quiet).unwrap();
+        let mut hit = 0;
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row[0], i);
+            let truth = exact(&d, dim, &d[i * dim..(i + 1) * dim], k);
+            hit += row.iter().filter(|x| truth.contains(x)).count();
+        }
+        let recall = hit as f64 / (n * k) as f64;
         assert!(recall > 0.95, "recall {recall}");
     }
 
