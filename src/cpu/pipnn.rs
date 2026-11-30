@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use thousands::*;
 
+use crate::cpu::nndescent::leaf_order;
 use crate::cpu::vamana::compute_medoid;
 use crate::prelude::*;
 use crate::utils::ball_carving::{ball_carve, BallCarvingParams};
@@ -1134,6 +1135,15 @@ where
         let (mut vectors_flat, n, dim) = data.into_row_major();
         prepare(&mut vectors_flat, dim, metric)?;
 
+        // Rows go into RP-tree leaf order so the walk's gathers stay local;
+        // the output is mapped back below.
+        let start = Instant::now();
+        let new_to_old = leaf_order(&vectors_flat, dim, Dist::SquaredEuclidean, seed);
+        permute_rows_in_place(&mut vectors_flat, dim, &new_to_old);
+        if verbosity.detailed_verbosity() {
+            println!(" Leaf-order row permutation in {:.2?}", start.elapsed());
+        }
+
         let rows: Vec<(Vec<u32>, Vec<T>)> = match refine {
             PipnnKnnRefine::Beam(ef) => {
                 let index = Self::build(
@@ -1180,7 +1190,8 @@ where
         let width = k + include_self as usize;
         let mut indices = vec![KNN_GRAPH_EMPTY; n * width];
         let mut distances = return_dist.then(|| vec![T::max_value(); n * width]);
-        for (i, (ids, dists)) in rows.into_iter().enumerate() {
+        for (new, (ids, dists)) in rows.into_iter().enumerate() {
+            let i = new_to_old[new] as usize;
             let off = i * width + include_self as usize;
             if include_self {
                 indices[i * width] = i as u32;
@@ -1188,7 +1199,9 @@ where
                     dd[i * width] = T::zero();
                 }
             }
-            indices[off..off + ids.len()].copy_from_slice(&ids);
+            for (slot, &id) in indices[off..off + ids.len()].iter_mut().zip(&ids) {
+                *slot = new_to_old[id as usize];
+            }
             if let Some(dd) = distances.as_mut() {
                 for (j, d) in dists.into_iter().enumerate() {
                     dd[off + j] = report(d, metric);
