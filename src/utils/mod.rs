@@ -2,10 +2,12 @@
 //! calculations, to highly optimised k-means clustering to structure to be
 //! kept on the heap, shared traits, etd.
 
+pub mod ball_carving;
 pub mod dist;
 pub mod e_means;
 pub mod gemm;
 pub mod graph_utils;
+pub mod hash_prune;
 pub mod heap_structs;
 pub mod hnsw_graph;
 pub mod input;

@@ -552,6 +552,24 @@ impl<T: Copy + Send + Sync> UpdateGrouper<T> {
 
         &self.data
     }
+
+    /// The last grouped batch with each target's segment end.
+    ///
+    /// Valid after [`UpdateGrouper::group_counted`]: every cursor has been
+    /// bumped once per update, so it stops at its segment's end, and target
+    /// `t` owns `grouped[ends[t - 1]..ends[t]]` (from 0 for `t = 0`). This
+    /// lets a consumer walk targets in parallel without a boundary scan.
+    ///
+    /// ### Params
+    ///
+    /// * `n` - Number of nodes, as passed to the grouping
+    ///
+    /// ### Returns
+    ///
+    /// `(grouped, ends)`
+    pub fn grouped_with_ends(&self, n: usize) -> (&[Update<T>], &[AtomicU32]) {
+        (&self.data, &self.cursors[..n])
+    }
 }
 
 /// Find contiguous target boundaries in a sorted update batch.

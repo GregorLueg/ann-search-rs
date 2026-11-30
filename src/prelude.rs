@@ -5,6 +5,7 @@
 //! ```
 
 pub use crate::cpu::nndescent::NNDescentKnnParams;
+pub use crate::cpu::pipnn::{PipnnKnnRefine, PipnnParams};
 pub use crate::errors::AnnSearchErrors;
 pub use crate::utils::dist::*;
 pub use crate::utils::e_means::{EMeansBatchLaw, EMeansParams, KMeansAlgorithm};

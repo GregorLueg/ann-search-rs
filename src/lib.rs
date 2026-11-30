@@ -73,7 +73,7 @@ use crate::serialise::IndexIo;
 
 use crate::cpu::{
     annoy::*, ball_tree::*, exhaustive::*, hnsw::*, ivf::*, kd_forest::*, kmknn::*, lsh::*,
-    nndescent::*, nsg::*, rnn_descent::*, soar::*, vamana::*,
+    nndescent::*, nsg::*, pipnn::*, rnn_descent::*, soar::*, vamana::*,
 };
 use crate::prelude::*;
 use crate::utils::nndescent_utils::ApplySortedUpdates;
@@ -1716,6 +1716,166 @@ where
     VamanaIndex<T>: VamanaState<T>,
 {
     index.generate_knn(k, ef_search, return_dist, verbosity)
+}
+
+///////////
+// PiPNN //
+///////////
+
+/// Build a PiPNN index
+///
+/// Partitions the data into overlapping leaves by randomised ball carving,
+/// links every point to its nearest in-leaf neighbours via one GEMM per leaf,
+/// prunes the candidates per node with HashPrune and finishes with a
+/// RobustPrune. No beam searches during the build, and the result is
+/// deterministic for a seed.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `params` - Build parameters; `None` for the defaults
+/// * `dist_metric` - "euclidean" or "cosine"
+/// * `seed` - Random seed
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The built index, or an error for Manhattan, a bad parameter or too many
+/// samples for `u32` ids.
+pub fn build_pipnn_index<T>(
+    mat: impl AnnMatrix<T>,
+    params: Option<PipnnParams>,
+    dist_metric: &str,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<PipnnIndex<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    PipnnIndex::build(mat, metric, &params.unwrap_or_default(), seed, verbosity)
+}
+
+/// Query a PiPNN index
+///
+/// ### Params
+///
+/// * `query_mat` - Queries as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built index.
+/// * `k` - Number of neighbours to return.
+/// * `ef_search` - Beam width; `None` for the default.
+/// * `return_dist` - Whether to return distances.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`.
+pub fn query_pipnn_index<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &PipnnIndex<T>,
+    k: usize,
+    ef_search: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let (queries, nq, dim) = query_mat.into_row_major();
+
+    query_parallel("PiPNN index", nq, return_dist, verbosity, |i| {
+        index.query(&queries[i * dim..(i + 1) * dim], k, ef_search)
+    })
+}
+
+/// Self-query a PiPNN index to generate a full kNN graph
+///
+/// Each search starts at the point itself rather than at the medoid.
+///
+/// ### Params
+///
+/// * `index` - Reference to the built index.
+/// * `k` - Number of neighbours to return, the point itself included.
+/// * `ef_search` - Beam width; `None` for the default.
+/// * `return_dist` - Whether to return distances.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`.
+pub fn query_pipnn_self<T>(
+    index: &PipnnIndex<T>,
+    k: usize,
+    ef_search: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    index.generate_knn(k, ef_search, return_dist, verbosity)
+}
+
+/// Build a kNN graph with the PiPNN construction
+///
+/// The matrix-in, graph-out path: nothing else is kept.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. See [`AnnMatrix`].
+/// * `k` - Neighbours per point, the point itself not counted.
+/// * `params` - Build parameters; `None` for the defaults
+/// * `refine` - Beam-search the pruned graph, or re-rank the reservoirs
+///   directly. See [`PipnnKnnRefine`].
+/// * `dist_metric` - "euclidean" or "cosine"
+/// * `include_self` - Prepend each point to its own row at distance 0
+/// * `return_dist` - Keep the distances
+/// * `seed` - Random seed
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The flat kNN graph, or an error for Manhattan, a bad parameter or too many
+/// samples for `u32` ids.
+#[allow(clippy::too_many_arguments)]
+pub fn build_knn_graph_pipnn<T>(
+    mat: impl AnnMatrix<T>,
+    k: usize,
+    params: Option<PipnnParams>,
+    refine: PipnnKnnRefine,
+    dist_metric: &str,
+    include_self: bool,
+    return_dist: bool,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<KnnGraph<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    PipnnIndex::knn_graph(
+        mat,
+        metric,
+        k,
+        &params.unwrap_or_default(),
+        refine,
+        include_self,
+        return_dist,
+        seed,
+        verbosity,
+    )
 }
 
 /////////
