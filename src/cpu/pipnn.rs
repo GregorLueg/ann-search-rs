@@ -60,8 +60,10 @@ const REPLICA_SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// PiPNN build parameters.
 ///
-/// Defaults follow the paper where it gives a value; the partition defaults
-/// (`fanout`, `leader_frac`, `c_min`) are starting points, not tuned.
+/// Defaults follow the paper where it gives a value. `leaf_k = 3` sits in the
+/// paper's 2-4 range: at 2 the graph is too sparse to navigate well. The
+/// partition defaults (`fanout`, `leader_frac`, `c_min`) come from a short
+/// sweep and are not tuned.
 #[derive(Clone, Debug)]
 pub struct PipnnParams {
     /// Maximum out-degree of the final graph
@@ -101,12 +103,12 @@ impl Default for PipnnParams {
             final_prune: true,
             l_max: 64,
             hash_bits: 12,
-            leaf_k: 2,
+            leaf_k: 3,
             c_max: 1024,
             c_min: 128,
             leader_frac: 0.01,
             leader_cap: 1000,
-            fanout: vec![4, 2],
+            fanout: vec![8, 2],
             replicas: 1,
             random_links: 4,
         }
@@ -1358,8 +1360,6 @@ mod tests {
             c_max: 256,
             c_min: 32,
             leader_frac: 0.02,
-            leaf_k: 3,
-            fanout: vec![8, 2],
             ..PipnnParams::default()
         }
     }
