@@ -42,7 +42,7 @@ use crate::utils::*;
 
 /// Leaf memberships handled per edge batch. Each membership emits up to
 /// `2 * leaf_k` 12-byte edges, so this bounds the batch buffer at about
-/// 100 MB for `leaf_k = 2`. Not tuned.
+/// 150 MB at the default `leaf_k = 3`. Not tuned.
 const LEAF_BATCH_POINTS: usize = 1 << 21;
 
 /// Beam width when the caller passes none. Same as Vamana's, not tuned here.
@@ -51,6 +51,10 @@ const DEFAULT_EF_SEARCH: usize = 75;
 /// Reachability sweeps of the connectivity repair. A sweep after the first
 /// only re-checks edges an earlier one displaced.
 const MAX_REPAIR_SWEEPS: usize = 4;
+
+/// Largest sample count the index can address. The beam's
+/// [`NeighbourQueue`] keeps its expanded flag in bit 31 of the id.
+const MAX_SAMPLES: usize = (1 << 31) - 1;
 
 /// Seed offset between replicas, so each carves an independent partition.
 const REPLICA_SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -365,6 +369,28 @@ fn prepare<T: AnnSearchFloat>(
         }
         Dist::Manhattan => Err(AnnSearchErrors::DistanceNotSupported(metric)),
     }
+}
+
+/// Reject sample counts the index cannot hold.
+///
+/// ### Params
+///
+/// * `n` - Number of samples
+///
+/// ### Returns
+///
+/// `Ok(())`, or an error for an empty input or more than [`MAX_SAMPLES`]
+fn check_samples(n: usize) -> Result<(), AnnSearchErrors> {
+    if n == 0 {
+        return Err(AnnSearchErrors::EmptyInput);
+    }
+    if n > MAX_SAMPLES {
+        return Err(AnnSearchErrors::TooManySamples {
+            n,
+            max: MAX_SAMPLES,
+        });
+    }
+    Ok(())
 }
 
 /// Permute rows into RP-tree leaf order, so the graph walks gather from
@@ -706,9 +732,13 @@ fn beam_walk<T: AnnSearchFloat>(
 /// graph can split into components the medoid cannot reach. As in NSG, each
 /// unreached component gets one incoming edge: a search from the entry towards
 /// its first node finds the nearest reached nodes, and the nearest one with a
-/// free slot links to it. If every beam node is full, the nearest gives up its
-/// last (farthest selected) edge; a further sweep re-checks reachability, since
-/// that edge may have been someone's only way in.
+/// free slot links to it. If every beam node is full, the nearest one with an
+/// edge to a node of in-degree two or more gives that edge up, so the
+/// displaced target keeps a way in; only if none has one does the nearest give
+/// up its last edge. Displacement can still strand a node whose other in-edges
+/// come from unreached nodes, so a further sweep re-checks reachability, and
+/// if the last allowed sweep still changed edges a final pass counts what is
+/// left unreachable and warns.
 ///
 /// ### Params
 ///
@@ -732,10 +762,17 @@ fn connect_from_entry<T: AnnSearchFloat + ThreadLocalSearchState>(
 ) -> usize {
     let n = data.len() / dim;
     let mut patched = 0;
+    let mut settled = false;
     for _ in 0..MAX_REPAIR_SWEEPS {
         let mut reached = vec![false; n];
         let mut stack = vec![entry as u32];
         reached[entry] = true;
+        let mut indeg = vec![0u32; n];
+        for &x in graph.iter() {
+            if x != u32::MAX {
+                indeg[x as usize] += 1;
+            }
+        }
         let mut cursor = 0;
         let mut added = 0;
         loop {
@@ -758,34 +795,79 @@ fn connect_from_entry<T: AnnSearchFloat + ThreadLocalSearchState>(
             }
             let u = cursor;
             let q = &data[u * dim..(u + 1) * dim];
-            let host = T::with_search_state(|state| {
+            let (host, slot) = T::with_search_state(|state| {
                 beam_walk(data, dim, graph, r, q, ef, entry, state);
-                let free = state
-                    .beam
-                    .iter()
-                    .map(|(_, id)| id as usize)
-                    .find(|&t| graph[t * r + r - 1] == u32::MAX);
-                free.unwrap_or_else(|| {
-                    state
-                        .beam
-                        .iter()
-                        .next()
-                        .map_or(entry, |(_, id)| id as usize)
-                })
+                let beam = || state.beam.iter().map(|(_, id)| id as usize);
+                if let Some(t) = beam().find(|&t| graph[t * r + r - 1] == u32::MAX) {
+                    let row = &graph[t * r..(t + 1) * r];
+                    return (t, row.iter().position(|&x| x == u32::MAX).unwrap_or(r - 1));
+                }
+                for t in beam() {
+                    let row = &graph[t * r..(t + 1) * r];
+                    if let Some(s) = (0..r).rev().find(|&s| indeg[row[s] as usize] >= 2) {
+                        return (t, s);
+                    }
+                }
+                (beam().next().unwrap_or(entry), r - 1)
             });
-            let row = &mut graph[host * r..(host + 1) * r];
-            let slot = row.iter().position(|&x| x == u32::MAX).unwrap_or(r - 1);
-            row[slot] = u as u32;
+            let old = graph[host * r + slot];
+            if old != u32::MAX {
+                indeg[old as usize] -= 1;
+            }
+            graph[host * r + slot] = u as u32;
+            indeg[u] += 1;
             reached[u] = true;
             stack.push(u as u32);
             added += 1;
         }
         patched += added;
         if added == 0 {
+            settled = true;
             break;
         }
     }
+    if !settled {
+        let unreached = n - reachable_count(graph, r, n, entry);
+        if unreached > 0 {
+            println!(
+                "[WARNING] PiPNN connectivity repair left {} nodes unreachable from the entry after {MAX_REPAIR_SWEEPS} sweeps.",
+                unreached.separate_with_underscores()
+            );
+        }
+    }
     patched
+}
+
+/// Number of nodes reachable from the entry.
+///
+/// ### Params
+///
+/// * `graph` - Flat graph, `n * r`, `u32::MAX` padded
+/// * `r` - Row stride
+/// * `n` - Number of nodes
+/// * `entry` - Start node
+///
+/// ### Returns
+///
+/// Count of reached nodes, the entry included
+fn reachable_count(graph: &[u32], r: usize, n: usize, entry: usize) -> usize {
+    let mut reached = vec![false; n];
+    let mut stack = vec![entry as u32];
+    reached[entry] = true;
+    let mut count = 1;
+    while let Some(v) = stack.pop() {
+        for &nb in &graph[v as usize * r..(v as usize + 1) * r] {
+            if nb == u32::MAX {
+                break;
+            }
+            if !reached[nb as usize] {
+                reached[nb as usize] = true;
+                count += 1;
+                stack.push(nb);
+            }
+        }
+    }
+    count
 }
 
 /// Exact distances from one node to its reservoir candidates, sorted.
@@ -877,13 +959,15 @@ fn final_graph<T: AnnSearchFloat>(
                 let mut rng =
                     SmallRng::seed_from_u64(seed ^ (p as u64).wrapping_mul(REPLICA_SEED_STRIDE));
                 pool.extend((0..params.random_links).map(|_| rng.random_range(0..n as u32)));
+                pool.sort_unstable();
+                pool.dedup();
                 exact_sorted(data, dim, p, pool, cands);
                 selected.clear();
                 for &(d_pc, c) in cands.iter() {
                     if selected.len() >= r {
                         break;
                     }
-                    if c as usize == p || selected.last() == Some(&c) {
+                    if c as usize == p {
                         continue;
                     }
                     if params.final_prune && occluded(data, dim, c, d_pc, selected, alpha_t) {
@@ -957,7 +1041,8 @@ where
     ///
     /// ### Returns
     ///
-    /// The built index, or an error for Manhattan or a bad parameter
+    /// The built index, or an error for Manhattan, a bad parameter, an empty
+    /// input or 2^31 or more samples
     ///
     /// ### References
     ///
@@ -972,6 +1057,7 @@ where
         params.validate()?;
         let log = BuildLog::new("PiPNN index", verbosity);
         let (mut vectors_flat, n, dim) = data.into_row_major();
+        check_samples(n)?;
         prepare(&mut vectors_flat, dim, metric)?;
         let original_ids = to_leaf_order(&mut vectors_flat, dim, seed, verbosity);
 
@@ -1154,7 +1240,8 @@ where
     ///
     /// ### Returns
     ///
-    /// The flat kNN graph
+    /// The flat kNN graph, or an error for Manhattan, a bad parameter, an
+    /// empty input or 2^31 or more samples
     #[allow(clippy::too_many_arguments)]
     pub fn knn_graph(
         data: impl AnnMatrix<T>,
@@ -1169,20 +1256,26 @@ where
     ) -> Result<KnnGraph<T>, AnnSearchErrors> {
         params.validate()?;
         let (mut vectors_flat, n, dim) = data.into_row_major();
+        check_samples(n)?;
         prepare(&mut vectors_flat, dim, metric)?;
 
         // Both arms work on rows in leaf order; `new_to_old` maps the output
         // back below.
         let (rows, new_to_old): (Vec<(Vec<u32>, Vec<T>)>, Vec<u32>) = match refine {
             PipnnKnnRefine::Beam(ef) => {
+                let log = BuildLog::new("PiPNN kNN (beam)", verbosity);
+                let start = Instant::now();
                 let index = Self::build(
                     (vectors_flat, n, dim),
                     Dist::SquaredEuclidean,
                     params,
                     seed,
-                    verbosity,
+                    Verbosity::Quiet,
                 )?;
-                let log = BuildLog::new("PiPNN kNN (beam)", verbosity);
+                if verbosity.detailed_verbosity() {
+                    println!(" Built PiPNN graph in {:.2?}", start.elapsed());
+                }
+                let start = Instant::now();
                 let ef = ef.max(k + 1);
                 let rows = (0..n)
                     .into_par_iter()
@@ -1198,6 +1291,9 @@ where
                             .unzip()
                     })
                     .collect();
+                if verbosity.detailed_verbosity() {
+                    println!(" Beam self-query (ef {ef}) in {:.2?}", start.elapsed());
+                }
                 log.finish();
                 (rows, index.original_ids)
             }
@@ -1636,5 +1732,71 @@ mod tests {
             let recall = hit as f64 / (200 * k) as f64;
             assert!(recall > 0.9, "{refine:?} recall {recall}");
         }
+    }
+
+    #[test]
+    fn test_pipnn_knn_graph_include_self_layout() {
+        let (n, dim, k) = (2000, 8, 5);
+        let d = data(n, dim, 9);
+        for refine in [PipnnKnnRefine::Beam(32), PipnnKnnRefine::Reservoir(4)] {
+            let g = PipnnIndex::knn_graph(
+                (d.clone(), n, dim),
+                Dist::SquaredEuclidean,
+                k,
+                &small_params(),
+                refine,
+                true,
+                true,
+                0,
+                Verbosity::Quiet,
+            )
+            .unwrap();
+            assert_eq!(g.k, k + 1);
+            let dist = g.distances.as_ref().unwrap();
+            for i in 0..n {
+                assert_eq!(g.indices[i * (k + 1)], i as u32, "{refine:?}");
+                assert_eq!(dist[i * (k + 1)], 0.0);
+                assert!(!g.indices[i * (k + 1) + 1..(i + 1) * (k + 1)].contains(&(i as u32)));
+            }
+        }
+    }
+
+    #[test]
+    fn test_pipnn_empty_input_is_rejected() {
+        let empty: Vec<f32> = Vec::new();
+        let err = PipnnIndex::build(
+            (empty.clone(), 0, 8),
+            Dist::SquaredEuclidean,
+            &small_params(),
+            0,
+            Verbosity::Quiet,
+        );
+        assert!(matches!(err, Err(AnnSearchErrors::EmptyInput)));
+        let err = PipnnIndex::knn_graph(
+            (empty, 0, 8),
+            Dist::SquaredEuclidean,
+            5,
+            &small_params(),
+            PipnnKnnRefine::Beam(32),
+            false,
+            false,
+            0,
+            Verbosity::Quiet,
+        );
+        assert!(matches!(err, Err(AnnSearchErrors::EmptyInput)));
+    }
+
+    #[test]
+    fn test_pipnn_small_degree_graph_is_connected() {
+        let (n, dim) = (3000, 8);
+        let d = data(n, dim, 10);
+        let params = PipnnParams {
+            r: 4,
+            ..small_params()
+        };
+        let idx =
+            PipnnIndex::build((d, n, dim), Dist::SquaredEuclidean, &params, 3, Verbosity::Quiet)
+                .unwrap();
+        assert_eq!(reachable_count(&idx.graph, idx.r, n, idx.entry as usize), n);
     }
 }

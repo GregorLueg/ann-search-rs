@@ -44,6 +44,10 @@ pub enum AnnSearchErrors {
         max: usize,
     },
 
+    /// The input holds no samples.
+    #[error("The input holds no samples.")]
+    EmptyInput,
+
     // -- lsh errors --
     /// Requested hash width exceeds what a directly addressed bucket table can
     /// hold.

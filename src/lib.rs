@@ -1743,7 +1743,7 @@ where
 /// ### Returns
 ///
 /// The built index, or an error for Manhattan, a bad parameter or too many
-/// samples for `u32` ids.
+/// samples (none, or 2^31 or more).
 pub fn build_pipnn_index<T>(
     mat: impl AnnMatrix<T>,
     params: Option<PipnnParams>,
@@ -1755,7 +1755,6 @@ where
     T: AnnSearchFloat + ThreadLocalSearchState,
 {
     let mat = mat.into_row_major();
-    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
     let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
         println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
         Dist::default()
@@ -1843,7 +1842,7 @@ where
 /// ### Returns
 ///
 /// The flat kNN graph, or an error for Manhattan, a bad parameter or too many
-/// samples for `u32` ids.
+/// samples (none, or 2^31 or more).
 #[allow(clippy::too_many_arguments)]
 pub fn build_knn_graph_pipnn<T>(
     mat: impl AnnMatrix<T>,
@@ -1860,7 +1859,6 @@ where
     T: AnnSearchFloat + ThreadLocalSearchState,
 {
     let mat = mat.into_row_major();
-    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
     let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
         println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
         Dist::default()
