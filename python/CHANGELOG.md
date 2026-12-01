@@ -3,7 +3,7 @@
 Changes to the `ann-search` Python package. The Rust crate it wraps,
 `ann-search-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
-## 0.7.3
+## 0.7.2
 
 Requires `ann-search-rs` 0.13.2
 
