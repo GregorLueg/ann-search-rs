@@ -589,23 +589,35 @@ where
                 Self::with_build_state(|state_cell| {
                     let mut state = state_cell.borrow_mut();
 
-                    // 1.) beam search from medoid to target `p` -> leaves up to
-                    // L_build candidates in `scratch_working`
-                    index.beam_search_build(p, medoid as usize, l_build, &build_graph, &mut state);
+                    // 1.) beam search from medoid to target `p` -> leaves every
+                    // visited node in `scratch_working`. Pass 2 also seeds the
+                    // beam with p's pass-1 edges, which already sit near p.
+                    let seeded = pass > 0;
+                    index.beam_search_build(
+                        p,
+                        medoid as usize,
+                        l_build,
+                        seeded,
+                        &build_graph,
+                        &mut state,
+                    );
 
-                    // 2.) add p's current neighbours to the candidate pool
+                    // 2.) add p's current neighbours to the candidate pool,
+                    // unless the walk was seeded with them
                     let scratch = &mut state.scratch_working;
 
-                    // SAFETY: benign race -- we only read p's own edges and
-                    // the parallel iterator guarantees no other thread writes
-                    // to p at this point.
-                    let current_out_edges = unsafe { build_graph.get_neighbours_slice(p) };
-                    for &nbr in current_out_edges {
-                        if nbr == u32::MAX {
-                            break;
+                    if !seeded {
+                        // SAFETY: benign race -- we only read p's own edges
+                        // and the parallel iterator guarantees no other thread
+                        // writes to p at this point.
+                        let current_out_edges = unsafe { build_graph.get_neighbours_slice(p) };
+                        for &nbr in current_out_edges {
+                            if nbr == u32::MAX {
+                                break;
+                            }
+                            let dist = index.distance(p, nbr as usize);
+                            scratch.push((OrderedFloat(dist), nbr as usize));
                         }
-                        let dist = index.distance(p, nbr as usize);
-                        scratch.push((OrderedFloat(dist), nbr as usize));
                     }
 
                     // 3.) robust prune to select the best R out-edges
@@ -735,11 +747,19 @@ where
     /// prune occludes; the long-range nodes the descent passed through fill the
     /// degree, and a wider beam would evict them.
     ///
+    /// Seeding the beam with the target's own out-edges, once they are no
+    /// longer random, fills it with near candidates from the start, so far
+    /// nodes on the way down from the medoid are rejected rather than accepted
+    /// and later evicted. The medoid stays the first entry, so the descent
+    /// still contributes to the pool.
+    ///
     /// ### Params
     ///
     /// * `target_node` - The target node
     /// * `entry_node` - The medoid of the data
     /// * `l_build` - Beam width during candidate building
+    /// * `seed_own_edges` - Also start from the target's current out-edges,
+    ///   which then land in the pool as well
     /// * `build_graph` - Reference to the construction graph
     /// * `state` - Mutable SearchState for that thread
     fn beam_search_build(
@@ -747,6 +767,7 @@ where
         target_node: usize,
         entry_node: usize,
         l_build: usize,
+        seed_own_edges: bool,
         build_graph: &VamanaConstructionGraph,
         state: &mut SearchState<T>,
     ) {
@@ -759,6 +780,24 @@ where
         state
             .scratch_working
             .push((OrderedFloat(entry_dist), entry_node));
+
+        if seed_own_edges {
+            // SAFETY: benign race, as for every unlocked neighbour read here
+            let own = unsafe { build_graph.get_neighbours_slice(target_node) };
+            for &nbr in own {
+                if nbr == u32::MAX {
+                    break;
+                }
+                let n_idx = nbr as usize;
+                if state.is_visited(n_idx) {
+                    continue;
+                }
+                state.mark_visited(n_idx);
+                let dist = self.distance(target_node, n_idx);
+                state.beam.insert(dist, nbr);
+                state.scratch_working.push((OrderedFloat(dist), n_idx));
+            }
+        }
 
         while let Some((_, current_id)) = state.beam.next_unexpanded() {
             let neighbours = unsafe { build_graph.get_neighbours_slice(current_id as usize) };
@@ -1362,7 +1401,7 @@ mod tests {
 
         VamanaIndex::<f32>::with_build_state(|cell| {
             let mut state = cell.borrow_mut();
-            index.beam_search_build(3, index.medoid as usize, l_build, &graph, &mut state);
+            index.beam_search_build(3, index.medoid as usize, l_build, false, &graph, &mut state);
 
             assert!(
                 state.scratch_working.len() > l_build,
