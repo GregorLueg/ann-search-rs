@@ -52,6 +52,7 @@ mod kmknn;
 mod lsh;
 mod nndescent;
 mod nsg;
+mod pipnn;
 mod rnn_descent;
 mod soar;
 mod vamana;
@@ -154,6 +155,7 @@ fn _ann_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<lsh::PyLsh>()?;
     m.add_class::<nndescent::PyNnDescent>()?;
     m.add_class::<nsg::PyNsg>()?;
+    m.add_class::<pipnn::PyPipnn>()?;
     m.add_class::<rnn_descent::PyRnnDescent>()?;
     m.add_class::<soar::PySoar>()?;
     m.add_class::<vamana::PyVamana>()?;

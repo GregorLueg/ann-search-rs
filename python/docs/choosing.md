@@ -28,7 +28,7 @@ Beyond that:
   of the approximate indices and the two knobs (`nlist`, `nprobe`) are easy to
   reason about.
 - **You have a GPU and n is large**: `CagraGpuIndex`. See [GPU](gpu.md).
-- **You need Manhattan**: that rules out twenty-two of them. See the table.
+- **You need Manhattan**: that rules out twenty-three of them. See the table.
 
 ## The table
 
@@ -39,6 +39,7 @@ Beyond that:
 | `HnswIndex` | no | layered proximity graph | yes | `ef_search` |
 | `VamanaIndex` | no | flat navigable graph | yes | `ef_search` |
 | `NsgIndex` | no | pruned monotonic graph | yes | `ef_search` |
+| `PipnnIndex` | no | flat graph from leaf GEMMs, no beam searches | no | `ef_search` |
 | `RnnDescentIndex` | no | graph, pruned during descent | yes | `ef_search` |
 | `NNDescentIndex` | no | kNN graph | yes | `ef_search` |
 | `IvfIndex` | no | k-means Voronoi cells | no | `nprobe` |
@@ -96,6 +97,12 @@ It is the sparsest of the graph indices, but only of those: `IvfIndex`,
 inside the graph family and not outside it. On the gaussian runs NSG queries in
 93.76 ms at recall 0.9957, which `KmknnIndex` (78.45 ms, recall 1.0) and
 `IvfIndex` (87.57 ms, 0.9996) both beat on either axis.
+
+**`PipnnIndex`** builds a flat graph like Vamana's without a single beam
+search: overlapping leaves from ball carving, one GEMM per leaf, then pruning.
+That makes it the graph index to reach for when the build is the cost, at large
+n and high dimension. Queries walk it like Vamana. `leaf_k` and `fanout` trade
+build time for graph quality, `ef_search` is the query knob. No Manhattan.
 
 **`RnnDescentIndex`** folds the pruning into the descent loop, so one pass hands
 back a graph that's already search-ready and no intermediate kNN graph is ever

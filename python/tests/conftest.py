@@ -25,6 +25,7 @@ APPROXIMATE: dict[type, float] = {
     ann.LshIndex: 0.80,
     ann.NNDescentIndex: 0.90,
     ann.NsgIndex: 0.90,
+    ann.PipnnIndex: 0.90,
     ann.RnnDescentIndex: 0.95,
     ann.SoarIndex: 0.90,
     ann.VamanaIndex: 0.90,
