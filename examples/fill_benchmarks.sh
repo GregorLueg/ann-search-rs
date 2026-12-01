@@ -203,6 +203,13 @@ case "$KIND" in
             "nsg:euclidean:lowrank:32|cargo run --example gridsearch_nsg --release -- --distance euclidean --data lowrank"
             "nsg:euclidean:cell:128|cargo run --example gridsearch_nsg --release -- --distance euclidean --data cell --dim 128"
 
+            # pipnn
+            "pipnn:euclidean:gaussian:32|cargo run --example gridsearch_pipnn --release -- --distance euclidean"
+            "pipnn:cosine:gaussian:32|cargo run --example gridsearch_pipnn --release -- --distance cosine"
+            "pipnn:euclidean:correlated:32|cargo run --example gridsearch_pipnn --release -- --distance euclidean --data correlated"
+            "pipnn:euclidean:lowrank:32|cargo run --example gridsearch_pipnn --release -- --distance euclidean --data lowrank"
+            "pipnn:euclidean:cell:128|cargo run --example gridsearch_pipnn --release -- --distance euclidean --data cell --dim 128"
+
             # rnn_descent
             "rnn_descent:euclidean:gaussian:32|cargo run --example gridsearch_rnn_descent --release -- --distance euclidean"
             "rnn_descent:cosine:gaussian:32|cargo run --example gridsearch_rnn_descent --release -- --distance cosine"

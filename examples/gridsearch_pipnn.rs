@@ -1,6 +1,6 @@
 mod commons;
 
-use ann_search_rs::prelude::*;
+use ann_search_rs::prelude::PipnnParams;
 use ann_search_rs::*;
 use clap::Parser;
 use commons::*;
@@ -75,38 +75,21 @@ fn main() {
 
     println!("-----------------------------");
 
-    // (R, leaf_k, fanout per depth)
-    let build_params: &[(usize, usize, &[usize])] = &[
-        (32, 2, &[4, 2]),
-        (32, 3, &[8, 2]),
-        (32, 4, &[8, 2]),
-        (64, 3, &[8, 2]),
-    ];
+    // R x leaf_k grid; everything else stays at the crate defaults.
+    let build_params: &[(usize, usize)] = &[(32, 2), (32, 3), (32, 4), (48, 2), (48, 3), (48, 4)];
 
     let ef_search_values: &[Option<usize>] = &[Some(50), None, Some(150)];
 
-    for &(r, leaf_k, fanout) in build_params {
-        let tag = format!(
-            "PiPNN-R{}-k{}-f{}",
-            r,
-            leaf_k,
-            fanout
-                .iter()
-                .map(|f| f.to_string())
-                .collect::<Vec<_>>()
-                .join("x")
-        );
-        println!("Building {tag}...");
+    for &(r, leaf_k) in build_params {
+        println!("Building PiPNN index (R={}, leaf_k={})...", r, leaf_k);
 
         let params = PipnnParams {
             r,
             leaf_k,
-            fanout: fanout.to_vec(),
             ..PipnnParams::default()
         };
-
         let start = Instant::now();
-        let idx = build_pipnn_index(
+        let pipnn_idx = build_pipnn_index(
             data.as_ref(),
             Some(params),
             &cli.distance,
@@ -116,18 +99,19 @@ fn main() {
         .unwrap();
         let build_time = start.elapsed().as_secs_f64() * 1000.0;
 
-        let index_size_mb = idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
+        let index_size_mb = pipnn_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
 
+        // External query benchmarks
         for &ef_search in ef_search_values {
             let ef_label = ef_search
                 .map(|e| e.to_string())
                 .unwrap_or("auto".to_string());
-            println!("Querying {tag} (ef_search={ef_label})...");
+            println!("Querying PiPNN index (ef_search={})...", ef_label);
 
             let start = Instant::now();
             let (approx_neighbors, approx_distances) = query_pipnn_index(
                 query_data.as_ref(),
-                &idx,
+                &pipnn_idx,
                 cli.k,
                 ef_search,
                 true,
@@ -149,7 +133,7 @@ fn main() {
             );
 
             results.push(BenchmarkResultSize {
-                method: format!("{tag}-ef{ef_label} (query)"),
+                method: format!("PiPNN-R{}-k{}-ef{} (query)", r, leaf_k, ef_label),
                 build_time_ms: build_time,
                 query_time_ms: query_time,
                 total_time_ms: build_time + query_time,
@@ -160,10 +144,10 @@ fn main() {
             });
         }
 
-        println!("Self-querying {tag}...");
+        println!("Self-querying PiPNN index...");
         let start = Instant::now();
         let (approx_neighbors_self, approx_distances_self) =
-            query_pipnn_self(&idx, cli.k, None, true, Verbosity::Quiet).unwrap();
+            query_pipnn_self(&pipnn_idx, cli.k, None, true, Verbosity::Quiet).unwrap();
         let self_query_time = start.elapsed().as_secs_f64() * 1000.0;
 
         let recall_self = calculate_recall(&true_neighbors_self, &approx_neighbors_self, cli.k);
@@ -179,7 +163,7 @@ fn main() {
         );
 
         results.push(BenchmarkResultSize {
-            method: format!("{tag} (self)"),
+            method: format!("PiPNN-R{}-k{} (self)", r, leaf_k),
             build_time_ms: build_time,
             query_time_ms: self_query_time,
             total_time_ms: build_time + self_query_time,
