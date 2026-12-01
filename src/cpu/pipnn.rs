@@ -1177,7 +1177,8 @@ where
         };
         let (mut ids, mut dists) =
             T::with_search_state(|state| self.search(q, k, ef, self.entry as usize, state));
-        ids.iter_mut().for_each(|id| *id = self.original_ids[*id] as usize);
+        ids.iter_mut()
+            .for_each(|id| *id = self.original_ids[*id] as usize);
         dists.iter_mut().for_each(|d| *d = report(*d, self.metric));
         Ok((ids, dists))
     }
@@ -1209,7 +1210,8 @@ where
                 let q = &self.vectors_flat[i * self.dim..(i + 1) * self.dim];
                 let (mut ids, mut dists) =
                     T::with_search_state(|state| self.search(q, k, ef, i, state));
-                ids.iter_mut().for_each(|id| *id = self.original_ids[*id] as usize);
+                ids.iter_mut()
+                    .for_each(|id| *id = self.original_ids[*id] as usize);
                 dists.iter_mut().for_each(|d| *d = report(*d, self.metric));
                 progress.tick();
                 (ids, dists)
@@ -1586,8 +1588,14 @@ mod tests {
         )
         .unwrap();
         // the build permutes rows, so this only holds if the output is mapped back
-        assert!(idx.original_ids.iter().enumerate().any(|(i, &o)| i != o as usize));
-        let (rows, _) = idx.generate_knn(k, Some(100), false, Verbosity::Quiet).unwrap();
+        assert!(idx
+            .original_ids
+            .iter()
+            .enumerate()
+            .any(|(i, &o)| i != o as usize));
+        let (rows, _) = idx
+            .generate_knn(k, Some(100), false, Verbosity::Quiet)
+            .unwrap();
         let mut hit = 0;
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(row[0], i);
@@ -1794,9 +1802,14 @@ mod tests {
             r: 4,
             ..small_params()
         };
-        let idx =
-            PipnnIndex::build((d, n, dim), Dist::SquaredEuclidean, &params, 3, Verbosity::Quiet)
-                .unwrap();
+        let idx = PipnnIndex::build(
+            (d, n, dim),
+            Dist::SquaredEuclidean,
+            &params,
+            3,
+            Verbosity::Quiet,
+        )
+        .unwrap();
         assert_eq!(reachable_count(&idx.graph, idx.r, n, idx.entry as usize), n);
     }
 }

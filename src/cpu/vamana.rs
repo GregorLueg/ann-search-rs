@@ -47,7 +47,11 @@ fn sort_order<T: AnnSearchFloat>(candidates: &[(OrderedFloat<T>, usize)], order:
     order.clear();
     order.extend(candidates.iter().enumerate().map(|(pos, &(d, _))| {
         let bits = d.0.to_f32().unwrap_or(f32::INFINITY).to_bits();
-        let ordered = if bits >> 31 == 1 { !bits } else { bits | (1 << 31) };
+        let ordered = if bits >> 31 == 1 {
+            !bits
+        } else {
+            bits | (1 << 31)
+        };
         ((ordered as u64) << 32) | pos as u64
     }));
     order.sort_unstable();
