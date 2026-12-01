@@ -59,13 +59,13 @@ recall target. `n/a` means no point on its sweep got there.
 
 | Method | Library | Peak (MiB) | Total (s) @ 0.90 | Total (s) @ 0.95 | Total (s) @ 0.99 |
 |---|---|---:|---:|---:|---:|
-| ivf | **ann_search_mlx** | 5,207 | 2.9 | 4.4 | 4.4 |
-| ivf | **ann_search_gpu** | 5,535 | 5.7 | 9.4 | 9.4 |
-| nndescent | **ann_search_gpu** | 13,944 | 8.5 | 8.5 | 18.7 |
-| nndescent | **ann_search_mlx** | 11,022 | 8.8 | 8.8 | 17.1 |
-| ivf | **ann_search** | 2,215 | 10.4 | 13.5 | 13.5 |
+| ivf | **ann_search_mlx** | 5,204 | 3.2 | 4.8 | 4.8 |
+| ivf | **ann_search_gpu** | 4,543 | 6.1 | 9.5 | 9.5 |
+| nndescent | **ann_search_gpu** | 13,958 | 8.6 | 8.6 | 18.7 |
+| nndescent | **ann_search_mlx** | 10,996 | 9.0 | 9.0 | 17.5 |
+| ivf | **ann_search** | 2,141 | 12.0 | 14.9 | 14.9 |
 | pipnn | **ann_search** | 2,773 | 14.7 | 16.3 | 22.2 |
-| nndescent | **ann_search** | 8,821 | 23.9 | 23.9 | 23.9 |
+| nndescent | **ann_search** | 7,846 | 24.3 | 24.3 | 24.3 |
 | nndescent | pynndescent | 11,691 | 29.5 | 29.5 | 48.7 |
 | hnsw | **ann_search** | 1,869 | 41.1 | 46.0 | 72.9 |
 | hnsw | hnswlib | 2,283 | 55.4 | 62.3 | 97.9 |
@@ -82,5 +82,5 @@ recall target. `n/a` means no point on its sweep got there.
 
 ### Runtime info
 
-*ann-search-rs 0.12.2 (commit v0.12.2-22-g50a9abd-dirty), run on 2026-11-13 on Apple M1 Max. Runs span commits py-v0.7.1-21-g5d19675, v0.12.2-22-g50a9abd-dirty.*
+*ann-search-rs 0.12.2 (commit v0.12.2-22-g50a9abd-dirty), run on 2026-11-13 on Apple M1 Max. Runs span commits py-v0.7.1-22-g6628268, v0.12.2-22-g50a9abd-dirty.*
 *All benchmarks were run on M1 Max MacBook Pro with 64 GB unified memory.*
