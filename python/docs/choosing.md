@@ -16,8 +16,9 @@ Beyond that:
   building an approximate index starts paying for itself is further out than
   you'd guess. Measure it on your data rather than assuming.
 - **You want the full self-kNN graph**, as for UMAP or a scanpy neighbourhood
-  graph: `NNDescentIndex`, then `extract_knn()`. It converges on the graph
-  directly instead of searching for something it already has.
+  graph: `knn_graph_nndescent()`, or `knn_graph_nndescent_gpu()` on a GPU. They
+  run NN-Descent's graph-only build and keep no index. If you also want to
+  query the graph later, `NNDescentIndex` and then `extract_knn()`.
 - **You need exactness but brute force is too slow**: `KmknnIndex`. Recall is 1
   by construction. The triangle-inequality bounds go slack as the
   dimensionality climbs: on the benchmark runs it queries 8.5x faster than

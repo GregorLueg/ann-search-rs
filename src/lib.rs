@@ -1822,60 +1822,6 @@ where
     index.generate_knn(k, ef_search, return_dist, verbosity)
 }
 
-/// Build a kNN graph with the PiPNN construction
-///
-/// The matrix-in, graph-out path: nothing else is kept.
-///
-/// ### Params
-///
-/// * `mat` - Input data as samples x features. See [`AnnMatrix`].
-/// * `k` - Neighbours per point, the point itself not counted.
-/// * `params` - Build parameters; `None` for the defaults
-/// * `refine` - Beam-search the pruned graph, or re-rank the reservoirs
-///   directly. See [`PipnnKnnRefine`].
-/// * `dist_metric` - "euclidean" or "cosine"
-/// * `include_self` - Prepend each point to its own row at distance 0
-/// * `return_dist` - Keep the distances
-/// * `seed` - Random seed
-/// * `verbosity` - See [`Verbosity`]
-///
-/// ### Returns
-///
-/// The flat kNN graph, or an error for Manhattan, a bad parameter or too many
-/// samples (none, or 2^31 or more).
-#[allow(clippy::too_many_arguments)]
-pub fn build_knn_graph_pipnn<T>(
-    mat: impl AnnMatrix<T>,
-    k: usize,
-    params: Option<PipnnParams>,
-    refine: PipnnKnnRefine,
-    dist_metric: &str,
-    include_self: bool,
-    return_dist: bool,
-    seed: usize,
-    verbosity: Verbosity,
-) -> Result<KnnGraph<T>, AnnSearchErrors>
-where
-    T: AnnSearchFloat + ThreadLocalSearchState,
-{
-    let mat = mat.into_row_major();
-    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
-        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
-        Dist::default()
-    });
-    PipnnIndex::knn_graph(
-        mat,
-        metric,
-        k,
-        &params.unwrap_or_default(),
-        refine,
-        include_self,
-        return_dist,
-        seed,
-        verbosity,
-    )
-}
-
 /////////
 // NSG //
 /////////

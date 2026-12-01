@@ -51,7 +51,6 @@ re-entering, NN-Descent hands back the graph it built anyway.
 If all you want is the kNN graph (UMAP, Leiden, anything single cell),
 `build_knn_graph_nndescent` and `build_knn_graph_nndescent_gpu` skip the index
 entirely: matrix in, flat `u32` graph out, nothing kept.
-`build_knn_graph_pipnn` does the same with the PiPNN construction.
 
 PiPNN (Rubel et al., 2026) builds its graph without a single beam search: one
 GEMM per overlapping leaf, then pruning. It has the cheapest build of the graph

@@ -44,7 +44,7 @@ from .indices import (
     SoarIndex,
     VamanaIndex,
 )
-from .knn_graph import knn_graph_nndescent, knn_graph_pipnn
+from .knn_graph import knn_graph_nndescent
 from .quantised import (
     ExhaustiveBf16Index,
     ExhaustiveOpqIndex,
@@ -99,7 +99,6 @@ __all__ = [
     "gpu_available",
     "knn_graph",
     "knn_graph_nndescent",
-    "knn_graph_pipnn",
     "mlx_available",
     "num_threads",
     "quantised",

@@ -147,7 +147,6 @@ fn _ann_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(datasets::subsample_queries, m)?)?;
 
     m.add_function(wrap_pyfunction!(knn_graph::knn_graph_nndescent, m)?)?;
-    m.add_function(wrap_pyfunction!(knn_graph::knn_graph_pipnn, m)?)?;
 
     m.add_class::<annoy::PyAnnoy>()?;
     m.add_class::<ball_tree::PyBallTree>()?;

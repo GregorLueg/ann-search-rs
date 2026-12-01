@@ -6,6 +6,7 @@ Module-level helpers, re-exported from the compiled core.
     options:
       members:
         - gpu_available
+        - knn_graph_nndescent
         - num_threads
         - set_num_threads
         - AnnSearchError

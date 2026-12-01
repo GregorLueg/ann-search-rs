@@ -45,9 +45,6 @@ def subsample_queries(x: np.ndarray, n_samples: int, seed: int, /) -> np.ndarray
 def knn_graph_nndescent(
     x: np.ndarray, **kwargs: Any
 ) -> tuple[np.ndarray, np.ndarray | None]: ...
-def knn_graph_pipnn(
-    x: np.ndarray, **kwargs: Any
-) -> tuple[np.ndarray, np.ndarray | None]: ...
 def knn_graph_nndescent_gpu(
     x: np.ndarray, **kwargs: Any
 ) -> tuple[np.ndarray, np.ndarray | None]: ...

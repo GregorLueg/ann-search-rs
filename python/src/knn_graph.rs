@@ -9,13 +9,12 @@
 //! `k` here is the crate's `k`, the self-edge not counted. The Python layer
 //! translates from its own `n_neighbors`, which counts it.
 
+use ann_search_rs::build_knn_graph_nndescent;
 use ann_search_rs::cpu::nndescent::NNDescentKnnParams;
-use ann_search_rs::cpu::pipnn::{PipnnKnnRefine, PipnnParams};
 use ann_search_rs::parse_annsearch_verbosity;
 use ann_search_rs::prelude::{KnnGraph, KNN_GRAPH_EMPTY};
-use ann_search_rs::{build_knn_graph_nndescent, build_knn_graph_pipnn};
 use numpy::{Element, IntoPyArray, PyArrayMethods};
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
@@ -199,97 +198,6 @@ pub fn knn_graph_nndescent<'py>(
             (data, n, dim),
             &metric,
             Some(params),
-            seed,
-            parse_annsearch_verbosity(verbose),
-        )
-    })
-}
-
-/// kNN graph by PiPNN, without keeping an index.
-///
-/// ### Params
-///
-/// * `x` - Samples by features, C-contiguous float32 or float64
-/// * `metric` - Already validated by the Python layer; never Manhattan
-/// * `k` - Neighbours per point, the self-edge not counted
-/// * `include_self` - Prepend `(i, 0)` to row `i`
-/// * `return_distance` - Keep the distances
-/// * `refine` - `"beam"` or `"reservoir"`
-/// * `refine_width` - Beam width for `"beam"`, reservoir hops for
-///   `"reservoir"`
-/// * `r` - Maximum out-degree of the pruned graph
-/// * `alpha` - RobustPrune slack on squared distances
-/// * `leaf_k` - Nearest in-leaf neighbours each point sends, both ways
-/// * `c_max` - Largest leaf
-/// * `c_min` - Partition children below this are merged
-/// * `l_max` - HashPrune reservoir slots per node, at most 255
-/// * `fanout` - Leaders each point joins, per recursion depth
-/// * `replicas` - Independent partitions streamed into the reservoirs
-/// * `random_links` - Random candidates added to each final prune pool
-/// * `seed` - Fixes the partition and so the graph
-/// * `verbose` - `0` quiet, `1` normal, `2` detailed
-///
-/// ### Returns
-///
-/// `(indices, distances)`, `(n, k + include_self)`, or a `ValueError` for an
-/// unknown `refine`.
-#[pyfunction]
-#[pyo3(signature = (
-    x, *, metric, k, include_self, return_distance, refine, refine_width, r, alpha,
-    leaf_k, c_max, c_min, l_max, fanout, replicas, random_links, seed = 42, verbose = 0
-))]
-#[allow(clippy::too_many_arguments)]
-pub fn knn_graph_pipnn<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    metric: String,
-    k: usize,
-    include_self: bool,
-    return_distance: bool,
-    refine: &str,
-    refine_width: usize,
-    r: usize,
-    alpha: f32,
-    leaf_k: usize,
-    c_max: usize,
-    c_min: usize,
-    l_max: usize,
-    fanout: Vec<usize>,
-    replicas: usize,
-    random_links: usize,
-    seed: usize,
-    verbose: usize,
-) -> PyResult<QueryOut<'py>> {
-    let refine = match refine {
-        "beam" => PipnnKnnRefine::Beam(refine_width),
-        "reservoir" => PipnnKnnRefine::Reservoir(refine_width),
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "refine must be 'beam' or 'reservoir', got '{other}'"
-            )))
-        }
-    };
-    let params = PipnnParams {
-        r,
-        alpha,
-        leaf_k,
-        c_max,
-        c_min,
-        l_max,
-        fanout,
-        replicas,
-        random_links,
-        ..PipnnParams::default()
-    };
-    graph_dispatch!(py, x, |data, n, dim| {
-        build_knn_graph_pipnn(
-            (data, n, dim),
-            k,
-            Some(params.clone()),
-            refine,
-            &metric,
-            include_self,
-            return_distance,
             seed,
             parse_annsearch_verbosity(verbose),
         )

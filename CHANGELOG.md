@@ -6,8 +6,7 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 ## 0.13.2
 
 - New PiPNN graph index (`build_pipnn_index()`, `query_pipnn_index()`,
-  `query_pipnn_self()`) and kNN graph builder (`build_knn_graph_pipnn()`),
-  with save and load under `serialise`.
+  `query_pipnn_self()`), with save and load under `serialise`.
 - Faster Vamana builds, and so faster QG builds. Results can differ at the
   same seed.
 
