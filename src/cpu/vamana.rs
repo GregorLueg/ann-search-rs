@@ -25,6 +25,32 @@ thread_local! {
     static VAMANA_BUILD_STATE_F64: RefCell<SearchState<f64>> = RefCell::new(SearchState::new(1000));
     static VAMANA_SEARCH_STATE_F32: RefCell<SearchState<f32>> = RefCell::new(SearchState::new(1000));
     static VAMANA_SEARCH_STATE_F64: RefCell<SearchState<f64>> = RefCell::new(SearchState::new(1000));
+    static PRUNE_ORDER: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Low half of a prune sort key: the candidate's position in the pool.
+const POS_MASK: u64 = 0xFFFF_FFFF;
+
+/// Sort a prune pool by distance through packed integer keys.
+///
+/// Each key is the distance's `f32` bit pattern, mapped so unsigned order
+/// matches float order, above the candidate's pool position. Sorting `u64`s
+/// is much cheaper than sorting the `(distance, id)` tuples, and the pool is
+/// the visited set of a whole walk, so it is long. Ties, including those
+/// `f64` distances acquire by rounding to `f32`, resolve by pool position.
+///
+/// ### Params
+///
+/// * `candidates` - Candidate pool, at most `u32::MAX` entries
+/// * `order` - Overwritten with the sorted keys, one per candidate
+fn sort_order<T: AnnSearchFloat>(candidates: &[(OrderedFloat<T>, usize)], order: &mut Vec<u64>) {
+    order.clear();
+    order.extend(candidates.iter().enumerate().map(|(pos, &(d, _))| {
+        let bits = d.0.to_f32().unwrap_or(f32::INFINITY).to_bits();
+        let ordered = if bits >> 31 == 1 { !bits } else { bits | (1 << 31) };
+        ((ordered as u64) << 32) | pos as u64
+    }));
+    order.sort_unstable();
 }
 
 /// Default beam width for the first build pass.
@@ -759,19 +785,22 @@ where
     /// ### Params
     ///
     /// * `base_node` - The node for which to prune the candidates
-    /// * `candidates` - Mutable reference to the current candidates
+    /// * `candidates` - Candidate pool, unsorted
     /// * `alpha` - Alpha parameter
     /// * `max_degree` - Maximum degree
+    ///
+    /// ### Returns
+    ///
+    /// Selected neighbour ids, nearest first
     fn robust_prune(
         &self,
         base_node: usize,
-        candidates: &mut [(OrderedFloat<T>, usize)],
+        candidates: &[(OrderedFloat<T>, usize)],
         alpha: f32,
         max_degree: usize,
     ) -> Vec<u32> {
-        // Full tuple, not just the distance: ties resolve towards the smaller
-        // id so the selected set is reproducible across runs and thread counts.
-        candidates.sort_unstable();
+        let mut order = PRUNE_ORDER.take();
+        sort_order(candidates, &mut order);
 
         let mut selected: Vec<u32> = Vec::with_capacity(max_degree);
         let alpha_t = T::from_f32(alpha).unwrap();
@@ -779,7 +808,8 @@ where
         let has_norms = !self.norms.is_empty();
         let mut previous = usize::MAX;
 
-        for &(cand_dist, cand_id) in candidates.iter() {
+        for &key in &order {
+            let (cand_dist, cand_id) = candidates[(key & POS_MASK) as usize];
             if cand_id == base_node {
                 continue;
             }
@@ -838,6 +868,7 @@ where
             }
         }
 
+        PRUNE_ORDER.set(order);
         selected
     }
 
