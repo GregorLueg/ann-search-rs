@@ -9,6 +9,7 @@ use std::cell::{RefCell, UnsafeCell};
 use std::cmp::{Ordering, Reverse};
 use std::time::Instant;
 
+use crate::cpu::nndescent::leaf_order;
 use crate::prelude::*;
 use crate::utils::dist::{cosine_distance_static, euclidean_distance_static};
 use crate::utils::graph_utils::SearchState;
@@ -482,7 +483,17 @@ where
         verbosity: Verbosity,
     ) -> Self {
         let log = BuildLog::new("Vamana index", verbosity);
-        let (vectors_flat, n, dim) = data.into_row_major();
+        let (mut vectors_flat, n, dim) = data.into_row_major();
+
+        // The walks gather rows at random; building on rows in RP-tree leaf
+        // order puts graph neighbours near each other in memory. Undone on
+        // return, so the index is indistinguishable from an unpermuted build.
+        let start = Instant::now();
+        let new_to_old = leaf_order(&vectors_flat, dim, metric, seed);
+        permute_rows_in_place(&mut vectors_flat, dim, &new_to_old);
+        if verbosity.detailed_verbosity() {
+            println!(" Leaf-order row permutation in {:.2?}", start.elapsed());
+        }
 
         let medoid = compute_medoid(&vectors_flat, n, dim, metric);
 
@@ -607,10 +618,46 @@ where
             }
         }
 
-        index.graph = build_graph.into_flat();
+        index.restore_order(build_graph.into_flat(), &new_to_old);
         log.finish();
 
         index
+    }
+
+    /// Undo the build's leaf-order row permutation.
+    ///
+    /// Moves the rows and norms back to input order and relabels the graph,
+    /// so ids handed out by queries are input row indices.
+    ///
+    /// ### Params
+    ///
+    /// * `graph` - Flat construction graph in permuted ids, `n * r` slots
+    /// * `new_to_old` - Input row of each permuted row
+    fn restore_order(&mut self, graph: Vec<u32>, new_to_old: &[u32]) {
+        let (n, r) = (self.n, self.r);
+        let mut old_to_new = vec![0u32; n];
+        for (new, &old) in new_to_old.iter().enumerate() {
+            old_to_new[old as usize] = new as u32;
+        }
+        permute_rows_in_place(&mut self.vectors_flat, self.dim, &old_to_new);
+        if !self.norms.is_empty() {
+            permute_rows_in_place(&mut self.norms, 1, &old_to_new);
+        }
+
+        let mut out = vec![u32::MAX; n * r];
+        out.par_chunks_mut(r.max(1))
+            .enumerate()
+            .for_each(|(old, row)| {
+                let new = old_to_new[old] as usize;
+                for (slot, &e) in row.iter_mut().zip(&graph[new * r..(new + 1) * r]) {
+                    if e == u32::MAX {
+                        break;
+                    }
+                    *slot = new_to_old[e as usize];
+                }
+            });
+        self.graph = out;
+        self.medoid = new_to_old[self.medoid as usize];
     }
 
     /// Calculate distance between two indexed points.
