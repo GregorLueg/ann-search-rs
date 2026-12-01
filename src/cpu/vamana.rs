@@ -771,7 +771,16 @@ where
         build_graph: &VamanaConstructionGraph,
         state: &mut SearchState<T>,
     ) {
-        state.reset(self.n);
+        // Every node the last walk marked is still in the pool, so unmarking
+        // those is a full clear at a fraction of a sweep over the bitset.
+        if state.visited.len() < self.n {
+            state.reset(self.n);
+        } else {
+            for &(_, id) in &state.scratch_working {
+                state.visited.set(id, false);
+            }
+            state.scratch_working.clear();
+        }
         state.beam.reset(l_build);
 
         state.mark_visited(entry_node);
