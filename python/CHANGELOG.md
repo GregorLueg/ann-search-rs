@@ -3,6 +3,14 @@
 Changes to the `ann-search` Python package. The Rust crate it wraps,
 `ann-search-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
+## 0.7.3
+
+Requires `ann-search-rs` 0.13.2
+
+- New `PipnnIndex`, a graph index built without beam searches.
+- Faster `VamanaIndex` and `QgIndex` builds from `ann-search-rs` 0.13.2.
+  Results can differ at the same seed.
+
 ## 0.7.1
 
 Requires `ann-search-rs` 0.13.1
