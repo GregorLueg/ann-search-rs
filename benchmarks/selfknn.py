@@ -215,6 +215,7 @@ METHODS: dict[str, Method] = {
         "HnswIndex", "ef_search", [16, 32, 64, 128], m=16, ef_construction=100
     ),
     "ann_search:ivf": ann_search_sweep("IvfIndex", "nprobe", [4, 8, 16, 32]),
+    "ann_search:pipnn": ann_search_sweep("PipnnIndex", "ef_search", [16, 32, 64, 128]),
     "ann_search:nndescent": ann_search_extract(
         "NNDescentIndex", [15, 30], "n_neighbors"
     ),
@@ -381,7 +382,9 @@ def plot(sweep: pl.DataFrame, out: Path) -> None:
             pts["recall"],
             color=colour,
             marker=marker,
-            linestyle={"ivf": "-", "hnsw": "--", "nndescent": ":"}.get(method, "-"),
+            linestyle={"ivf": "-", "hnsw": "--", "nndescent": ":", "pipnn": "-."}.get(
+                method, "-"
+            ),
             label=f"{library} {method}",
         )
     ax.set_xscale("log")

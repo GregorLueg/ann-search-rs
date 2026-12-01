@@ -39,6 +39,8 @@ included, computed in float64. `selfknn.py` downloads it on first use.
   by joining every leaf, as pynndescent does.
 - **HNSW** at M = 16 and ef_construction = 100 (ann-search, hnswlib), self-query
   swept over `ef_search` 16 to 128.
+- **PiPNN** at its defaults (R = 32, `leaf_k` = 3), self-query swept over
+  `ef_search` 16 to 128.
 - **IVF** at `nlist = sqrt(n)` (ann-search CPU, wgpu and MLX, faiss
   `IndexIVFFlat`), self-query swept over `nprobe` 4 to 32.
 - **Exact** is the MLX exhaustive index, as the floor every approximate method
@@ -62,6 +64,7 @@ recall target. `n/a` means no point on its sweep got there.
 | nndescent | **ann_search_gpu** | 13,944 | 8.5 | 8.5 | 18.7 |
 | nndescent | **ann_search_mlx** | 11,022 | 8.8 | 8.8 | 17.1 |
 | ivf | **ann_search** | 2,215 | 10.4 | 13.5 | 13.5 |
+| pipnn | **ann_search** | 2,773 | 14.7 | 16.3 | 22.2 |
 | nndescent | **ann_search** | 8,821 | 23.9 | 23.9 | 23.9 |
 | nndescent | pynndescent | 11,691 | 29.5 | 29.5 | 48.7 |
 | hnsw | **ann_search** | 1,869 | 41.1 | 46.0 | 72.9 |
@@ -79,5 +82,5 @@ recall target. `n/a` means no point on its sweep got there.
 
 ### Runtime info
 
-*ann-search-rs 0.12.2 (commit v0.12.2-22-g50a9abd-dirty), run on 2026-11-13 on Apple M1 Max.*
+*ann-search-rs 0.12.2 (commit v0.12.2-22-g50a9abd-dirty), run on 2026-11-13 on Apple M1 Max. Runs span commits py-v0.7.1-21-g5d19675, v0.12.2-22-g50a9abd-dirty.*
 *All benchmarks were run on M1 Max MacBook Pro with 64 GB unified memory.*
