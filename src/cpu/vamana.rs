@@ -82,8 +82,12 @@ fn resolve_l_build_pass1(l_build_pass1: Option<usize>, l_build: usize) -> usize 
 
 /// Construction-time graph wrapper
 struct VamanaConstructionGraph {
-    /// Each node gets a fixed array of size R. u32::MAX is the sentinel.
-    nodes: Vec<UnsafeCell<Vec<u32>>>,
+    /// One contiguous slot array, R slots per node in node order, so reading
+    /// a node's edges is one dependent load rather than two. u32::MAX is the
+    /// sentinel.
+    nodes: UnsafeCell<Vec<u32>>,
+    /// Number of nodes
+    n: usize,
     /// Striped spin-locks for concurrent edge updates during construction.
     /// Stripe count is independent of graph size, so memory overhead stays
     /// constant as the dataset grows.
@@ -113,13 +117,33 @@ impl VamanaConstructionGraph {
     ///
     /// Constructed self
     pub fn new(n: usize, r: usize, threads: usize) -> Self {
-        let nodes = (0..n).map(|_| UnsafeCell::new(vec![u32::MAX; r])).collect();
-
         Self {
-            nodes,
+            nodes: UnsafeCell::new(vec![u32::MAX; n * r]),
+            n,
             locks: StripedLocks::new(threads, r),
             r,
         }
+    }
+
+    /// Mutable view of a node's slot range.
+    ///
+    /// ### Params
+    ///
+    /// * `node_id` - The node
+    ///
+    /// ### Returns
+    ///
+    /// The node's R slots
+    ///
+    /// ### Safety
+    ///
+    /// Caller must hold the node's stripe lock or otherwise have exclusive
+    /// access to it. Slot ranges of different nodes are disjoint.
+    #[allow(clippy::mut_from_ref)]
+    #[inline]
+    unsafe fn slots_mut(&self, node_id: usize) -> &mut [u32] {
+        let base = (*self.nodes.get()).as_mut_ptr();
+        std::slice::from_raw_parts_mut(base.add(node_id * self.r), self.r)
     }
 
     /// Initialise the graph with random out-edges.
@@ -135,7 +159,7 @@ impl VamanaConstructionGraph {
     ///
     /// * `seed` - Base random seed for reproducible builds
     pub fn initialise_random(&self, seed: u64) {
-        let n = self.nodes.len();
+        let n = self.n;
         if n <= 1 {
             return;
         }
@@ -148,7 +172,7 @@ impl VamanaConstructionGraph {
 
             // SAFETY: the parallel iterator guarantees disjoint access; thread
             // `i` exclusively borrows `nodes[i]`.
-            let neighbors = unsafe { &mut *self.nodes[i].get() };
+            let neighbors = unsafe { self.slots_mut(i) };
 
             let mut count = 0;
             while count < actual_r {
@@ -180,7 +204,8 @@ impl VamanaConstructionGraph {
     /// or accept benign races.
     #[inline]
     pub unsafe fn get_neighbours_slice(&self, node_id: usize) -> &[u32] {
-        &*self.nodes[node_id].get()
+        let base = (*self.nodes.get()).as_ptr();
+        std::slice::from_raw_parts(base.add(node_id * self.r), self.r)
     }
 
     /// Count the number of actual (non-sentinel) neighbours for a node.
@@ -198,7 +223,7 @@ impl VamanaConstructionGraph {
     /// Number of valid (non-u32::MAX) entries
     #[inline]
     pub unsafe fn degree(&self, node_id: usize) -> usize {
-        let edges = &*self.nodes[node_id].get();
+        let edges = self.get_neighbours_slice(node_id);
         edges.iter().position(|&e| e == u32::MAX).unwrap_or(self.r)
     }
 
@@ -219,19 +244,13 @@ impl VamanaConstructionGraph {
     /// Convert the construction graph into a single flat `Vec<u32>` for
     /// queries.
     ///
-    /// Consumes the construction graph. The resulting flat layout has each
-    /// node's R-sized slot range stored contiguously in node-id order,
-    /// suitable for cache-friendly query traversal.
+    /// Consumes the construction graph and hands its slot array over as is.
     ///
     /// ### Returns
     ///
     /// Flattened neighbour array of size `n * r`
     pub fn into_flat(self) -> Vec<u32> {
-        let mut flat = Vec::with_capacity(self.nodes.len() * self.r);
-        for cell in self.nodes {
-            flat.extend(cell.into_inner());
-        }
-        flat
+        self.nodes.into_inner()
     }
 
     /// Set neighbours assuming the stripe lock is already held.
@@ -247,7 +266,7 @@ impl VamanaConstructionGraph {
     #[inline]
     pub fn set_neighbours_unsafe(&self, node_id: usize, neighbours: &[u32]) {
         unsafe {
-            let edges = &mut *self.nodes[node_id].get();
+            let edges = self.slots_mut(node_id);
             for i in 0..self.r {
                 edges[i] = if i < neighbours.len() {
                     neighbours[i]
@@ -270,7 +289,7 @@ impl VamanaConstructionGraph {
     #[inline]
     pub fn add_neighbour_unsafe(&self, node_id: usize, neighbour: u32) {
         unsafe {
-            let edges = &mut *self.nodes[node_id].get();
+            let edges = self.slots_mut(node_id);
             for i in 0..self.r {
                 if edges[i] == u32::MAX {
                     edges[i] = neighbour;
