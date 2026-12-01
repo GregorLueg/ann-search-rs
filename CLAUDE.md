@@ -26,7 +26,7 @@ cargo test --release --features quantised -- ivf_pq::tests::name_of_test --exact
 
 # Gridsearch examples (one per algorithm; feature-gated ones need the flag)
 # CPU:       annoy, balltree, hnsw, ivf, kd_forest, kmknn, lsh, nndescent, nsg,
-#            rnn_descent, soar, vamana
+#            pipnn, rnn_descent, soar, vamana
 # quantised: bf16, sq8, pq, opq, soar_pq, soar_opq
 # binary:    binary, rabitq, tq
 # gpu:       gpu, cagra, nsg_gpu, clustered_nndescent (plus the
@@ -101,7 +101,7 @@ src/
                    # (parallelism.rs), file staging
   cpu/             # CPU indices: annoy, ball_tree, exhaustive, hnsw, ivf,
                    #              kd_forest, kmknn, lsh, nndescent, nsg,
-                   #              rnn_descent, soar, vamana
+                   #              pipnn, rnn_descent, soar, vamana
   quantised/       # bf16/sq8/pq/opq × (exhaustive, ivf) + soar_pq, soar_opq
                    # (IVF-PQ/OPQ with SOAR spilling) + shared k_means, quantisers and
                    # pq_search (LUT and batched query kernels for all six PQ/OPQ indices)
@@ -135,7 +135,7 @@ NSG is the exception: it builds from an existing kNN graph, so alongside `build_
 
 `build_knn_graph_gpu` and `build_clustered_knn_graph_gpu` are also exceptions: they return a bare `KnnGraphGpu` handoff with no query functions, for feeding NSG or unpacking raw kNN.
 
-`build_knn_graph_nndescent` and `build_knn_graph_nndescent_gpu` are the matrix-in, graph-out paths: they return a flat `KnnGraph<T>` (`n * k` `u32` ids, optional distances, `KNN_GRAPH_EMPTY` padding) and keep nothing else.
+`build_knn_graph_nndescent`, `build_knn_graph_nndescent_gpu` and `build_knn_graph_pipnn` are the matrix-in, graph-out paths: they return a flat `KnnGraph<T>` (`n * k` `u32` ids, optional distances, `KNN_GRAPH_EMPTY` padding) and keep nothing else.
 
 `KnnOptionResult<T> = Result<(Vec<Vec<usize>>, Option<Vec<Vec<T>>>), AnnSearchErrors>`. Distances are optional so callers can skip storing them when they only need indices.
 
