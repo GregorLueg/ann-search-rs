@@ -348,7 +348,7 @@ where
     let n_bounds = n_slots - 1;
     let sample_size = BOUNDARY_SAMPLE.min(n);
 
-    let mut rng = StdRng::seed_from_u64(seed as u64 ^ 0x9E37_79B9);
+    let mut rng = StdRng::seed_from_u64(seed as u64 ^ SEED_MIX_32 as u64);
     let sample_ids: Vec<usize> = if sample_size == n {
         (0..n).collect()
     } else {

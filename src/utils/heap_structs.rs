@@ -3,6 +3,34 @@
 
 use num_traits::Float;
 
+/////////////////
+// Small top-k //
+/////////////////
+
+/// Insert into a short ascending top-k buffer by insertion shift.
+///
+/// For `k` of a handful, where a heap costs more than the shift. Strict
+/// less-than, so a candidate scanned later loses ties to an earlier one.
+///
+/// ### Params
+///
+/// * `best` - Ascending `(score, id)` buffer, pre-filled with
+///   `(infinity, u32::MAX)`
+/// * `score` - Candidate score
+/// * `id` - Candidate id
+#[inline(always)]
+pub(crate) fn insert_top_k<T: PartialOrd + Copy>(best: &mut [(T, u32)], score: T, id: u32) {
+    let k = best.len();
+    if score < best[k - 1].0 {
+        let mut pos = k - 1;
+        while pos > 0 && score < best[pos - 1].0 {
+            best[pos] = best[pos - 1];
+            pos -= 1;
+        }
+        best[pos] = (score, id);
+    }
+}
+
 ///////////////////
 // Float on heap //
 ///////////////////

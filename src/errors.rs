@@ -44,6 +44,10 @@ pub enum AnnSearchErrors {
         max: usize,
     },
 
+    /// The input holds no samples.
+    #[error("The input holds no samples.")]
+    EmptyInput,
+
     // -- lsh errors --
     /// Requested hash width exceeds what a directly addressed bucket table can
     /// hold.
@@ -105,6 +109,16 @@ pub enum AnnSearchErrors {
     /// An e-means parameter outside its permitted range
     #[error("Invalid e-means parameter '{name}' ({value}): {reason}.")]
     InvalidEMeansParam {
+        /// Name of the parameter
+        name: &'static str,
+        /// Value supplied
+        value: f64,
+        /// What the value must satisfy
+        reason: &'static str,
+    },
+    /// A PiPNN parameter outside its permitted range
+    #[error("Invalid PiPNN parameter '{name}' ({value}): {reason}.")]
+    InvalidPipnnParam {
         /// Name of the parameter
         name: &'static str,
         /// Value supplied

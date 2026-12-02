@@ -143,6 +143,29 @@ def ann_search_extract(cls_name: str, degrees: list[int], degree_param: str):
 
 
 @beartype
+def ann_search_graph(fn_name: str, degrees: list[int]):
+    """Graph-out NN-Descent: data in, kNN graph out, no index kept.
+
+    Degree matches `ann_search_extract`: the descent finds `deg` neighbours and
+    the self-edge comes on top, so the first K columns are comparable.
+    """
+
+    @beartype
+    def method(x: np.ndarray, threads: int) -> list[Point]:
+        import ann_search
+
+        ann_search.set_num_threads(threads)
+        fn = getattr(ann_search, fn_name)
+        points = []
+        for deg in degrees:
+            s, ids = timed(lambda deg=deg: fn(x, deg + 1, return_distance=False))
+            points.append((f"deg{deg}", s, 0.0, ids[:, :K]))
+        return points
+
+    return method
+
+
+@beartype
 def pynndescent_graph(x: np.ndarray, threads: int) -> list[Point]:
     """pynndescent's build graph, first K columns, no search.
 
@@ -215,17 +238,25 @@ METHODS: dict[str, Method] = {
         "HnswIndex", "ef_search", [16, 32, 64, 128], m=16, ef_construction=100
     ),
     "ann_search:ivf": ann_search_sweep("IvfIndex", "nprobe", [4, 8, 16, 32]),
+    "ann_search:pipnn": ann_search_sweep("PipnnIndex", "ef_search", [16, 32, 64, 128]),
     "ann_search:nndescent": ann_search_extract(
         "NNDescentIndex", [15, 30], "n_neighbors"
     ),
+    "ann_search:nndescent_graph": ann_search_graph("knn_graph_nndescent", [15, 30]),
     "ann_search_gpu:ivf": ann_search_sweep("IvfGpuIndex", "nprobe", [4, 8, 16, 32]),
     "ann_search_gpu:nndescent": ann_search_extract(
         "CagraGpuIndex", [15, 30], "graph_degree"
+    ),
+    "ann_search_gpu:nndescent_graph": ann_search_graph(
+        "knn_graph_nndescent_gpu", [15, 30]
     ),
     "ann_search_mlx:exhaustive": ann_search_sweep("ExhaustiveMlxIndex", None, [None]),
     "ann_search_mlx:ivf": ann_search_sweep("IvfMlxIndex", "nprobe", [4, 8, 16, 32]),
     "ann_search_mlx:nndescent": ann_search_extract(
         "CagraMlxIndex", [15, 30], "graph_degree"
+    ),
+    "ann_search_mlx:nndescent_graph": ann_search_graph(
+        "knn_graph_nndescent_mlx", [15, 30]
     ),
     "pynndescent:nndescent": pynndescent_graph,
     "hnswlib:hnsw": hnswlib_self,
@@ -381,7 +412,13 @@ def plot(sweep: pl.DataFrame, out: Path) -> None:
             pts["recall"],
             color=colour,
             marker=marker,
-            linestyle={"ivf": "-", "hnsw": "--", "nndescent": ":"}.get(method, "-"),
+            linestyle={
+                "ivf": "-",
+                "hnsw": "--",
+                "nndescent": ":",
+                "nndescent_graph": (0, (5, 1, 1, 1)),
+                "pipnn": "-.",
+            }.get(method, "-"),
             label=f"{library} {method}",
         )
     ax.set_xscale("log")

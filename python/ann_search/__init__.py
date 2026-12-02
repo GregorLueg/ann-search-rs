@@ -16,7 +16,7 @@ and infinite distances, and `kneighbors_graph` drops those slots.
 Indices are immutable. There's no incremental ``add``, so rebuild instead.
 """
 
-from . import _ann_search, datasets, quantised
+from . import _ann_search, datasets, knn_graph, quantised
 from ._ann_search import (
     AnnSearchError,
     IndexIoError,
@@ -39,10 +39,12 @@ from .indices import (
     LshIndex,
     NNDescentIndex,
     NsgIndex,
+    PipnnIndex,
     RnnDescentIndex,
     SoarIndex,
     VamanaIndex,
 )
+from .knn_graph import knn_graph_nndescent
 from .quantised import (
     ExhaustiveBf16Index,
     ExhaustiveOpqIndex,
@@ -84,6 +86,7 @@ __all__ = [
     "NNDescentIndex",
     "NotFittedError",
     "NsgIndex",
+    "PipnnIndex",
     "QgIndex",
     "RnnDescentIndex",
     "SoarIndex",
@@ -94,6 +97,8 @@ __all__ = [
     "__version__",
     "datasets",
     "gpu_available",
+    "knn_graph",
+    "knn_graph_nndescent",
     "mlx_available",
     "num_threads",
     "quantised",
@@ -105,12 +110,32 @@ __all__ = [
 # so `ann.IvfGpuIndex` works, and `ann_search.gpu` stays importable either way
 # for anyone who wants the ImportError to say why.
 if hasattr(_ann_search, "ExhaustiveGpu"):  # pragma: no cover - build-dependent
-    from .gpu import CagraGpuIndex, ExhaustiveGpuIndex, IvfGpuIndex
+    from .gpu import (
+        CagraGpuIndex,
+        ExhaustiveGpuIndex,
+        IvfGpuIndex,
+        knn_graph_nndescent_gpu,
+    )
 
-    __all__ += ["CagraGpuIndex", "ExhaustiveGpuIndex", "IvfGpuIndex"]
+    __all__ += [
+        "CagraGpuIndex",
+        "ExhaustiveGpuIndex",
+        "IvfGpuIndex",
+        "knn_graph_nndescent_gpu",
+    ]
 
 # Same for MLX, which only a source build with the `mlx` feature carries.
 if hasattr(_ann_search, "ExhaustiveMlx"):  # pragma: no cover - build-dependent
-    from .mlx import CagraMlxIndex, ExhaustiveMlxIndex, IvfMlxIndex
+    from .mlx import (
+        CagraMlxIndex,
+        ExhaustiveMlxIndex,
+        IvfMlxIndex,
+        knn_graph_nndescent_mlx,
+    )
 
-    __all__ += ["CagraMlxIndex", "ExhaustiveMlxIndex", "IvfMlxIndex"]
+    __all__ += [
+        "CagraMlxIndex",
+        "ExhaustiveMlxIndex",
+        "IvfMlxIndex",
+        "knn_graph_nndescent_mlx",
+    ]

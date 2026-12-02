@@ -296,9 +296,39 @@ pub(crate) fn leaf_order<T: AnnSearchFloat>(
     };
     let n = vectors_flat.len() / dim.max(1);
     let mut perms = vec![vec![0u32; n]];
-    let order_seed = (seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let order_seed = (seed as u64).wrapping_add(SEED_MIX);
     AnnoyTrees::build_seed_leaves(vectors_flat, dim, metric, &[order_seed], &mut perms);
     perms.pop().unwrap()
+}
+
+/// Permute rows in place into [`leaf_order`], so builds that gather rows by
+/// neighbour id read nearby memory.
+///
+/// ### Params
+///
+/// * `vectors_flat` - Flattened vector data, permuted in place
+/// * `dim` - Dimensionality of vectors
+/// * `metric` - Build metric; Manhattan orders by Euclidean splits
+/// * `seed` - Build seed
+/// * `verbosity` - Prints a timed stage line at `Detailed`
+///
+/// ### Returns
+///
+/// New-to-old id mapping.
+pub(crate) fn permute_to_leaf_order<T: AnnSearchFloat>(
+    vectors_flat: &mut [T],
+    dim: usize,
+    metric: Dist,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Vec<u32> {
+    let start = Instant::now();
+    let new_to_old = leaf_order(vectors_flat, dim, metric, seed);
+    permute_rows_in_place(vectors_flat, dim, &new_to_old);
+    if verbosity.detailed_verbosity() {
+        println!(" Reordered rows to leaf order in {:.2?}", start.elapsed());
+    }
+    new_to_old
 }
 
 /// Resolve the optional build parameters shared by both NN-Descent builds.
@@ -596,8 +626,7 @@ impl CandidateSets {
 #[inline(always)]
 fn edge_priority(seed: u64, u: u32, v: u32) -> u64 {
     let (lo, hi) = if u < v { (u, v) } else { (v, u) };
-    let mut z =
-        ((hi as u64) << 32 | lo as u64).wrapping_add(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut z = ((hi as u64) << 32 | lo as u64).wrapping_add(seed.wrapping_mul(SEED_MIX));
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
@@ -1445,16 +1474,15 @@ where
             for block in leaf.chunks(LEAF_JOIN_BLOCK) {
                 for (a, &p) in block.iter().enumerate() {
                     let rest = &block[a + 1..];
-                    let mut quads = rest.chunks_exact(4);
-                    for quad in &mut quads {
-                        let qs = [quad[0], quad[1], quad[2], quad[3]];
+                    let (quads, tail) = rest.as_chunks::<4>();
+                    for &qs in quads {
                         let ds = self.distance_4(p as usize, qs);
                         for (&q, d) in qs.iter().zip(ds) {
                             insert_sorted(row(p), q, d);
                             insert_sorted(row(q), p, d);
                         }
                     }
-                    for &q in quads.remainder() {
+                    for &q in tail {
                         let d = self.distance(p as usize, q as usize);
                         insert_sorted(row(p), q, d);
                         insert_sorted(row(q), p, d);
@@ -1609,12 +1637,7 @@ where
 
         // Every stage gathers rows by id, so put tree neighbours next to each
         // other in memory first. Undone before returning.
-        let start = Instant::now();
-        let new_to_old = leaf_order(&vectors_flat, dim, metric, seed);
-        permute_rows_in_place(&mut vectors_flat, dim, &new_to_old);
-        if verbosity.detailed_verbosity() {
-            println!(" Reordered rows to leaf order in {:.2?}", start.elapsed());
-        }
+        let new_to_old = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
 
         let norms = if metric == Dist::Cosine {
             (0..n)

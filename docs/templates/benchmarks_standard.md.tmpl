@@ -38,6 +38,7 @@ Manhattan distance.
 - [KmKnn](#kmknn)
 - [NNDescent](#nndescent)
 - [NSG](#nsg)
+- [PiPNN](#pipnn)
 - [Relative NNDescent](#relative-nndescent)
 - [SOAR](#soar)
 - [Vamana](#vamana)
@@ -717,6 +718,75 @@ Self is queried with the default `ef_search` (100).
 </br>
 <pre><code>
 <!-- BENCH:nsg:euclidean:cell:128 -->
+</code></pre>
+</details>
+
+### PiPNN
+
+Pick-in-Partitions Nearest Neighbours: a flat navigable graph built without a
+single beam search. Randomised ball carving splits the data into small
+overlapping leaves, one GEMM per leaf gives every point its nearest in-leaf
+neighbours, those edges stream both ways into bounded per-node HashPrune
+reservoirs, and a final RobustPrune leaves at most `R` edges. The build is
+deterministic for a seed. Queries are a greedy beam search from the medoid.
+Manhattan is not supported. See
+[Rubel et al., 2026](https://arxiv.org/abs/2602.21247).
+
+**Tunable parameters:**
+
+- *Max degree (R)*: Maximum out-degree per node in the final graph.
+- *Leaf neighbours (k)*: Nearest in-leaf neighbours each point sends, both
+  ways. The main build-quality knob.
+- *Search list size (ef_search)*: Beam width at query time. Defaults to `75`.
+
+Everything else (leaf sizes, fanout, reservoir size, alpha) stays at the crate
+defaults. Self is queried with `ef_search=75` (default value).
+
+<details>
+<summary><b>PiPNN - Euclidean (Gaussian)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:pipnn:euclidean:gaussian:32 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>PiPNN - Cosine (Gaussian)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:pipnn:cosine:gaussian:32 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>PiPNN - Euclidean (Correlated)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:pipnn:euclidean:correlated:32 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>PiPNN - Euclidean (LowRank)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:pipnn:euclidean:lowrank:32 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>PiPNN - Euclidean (NN embeddings; more dimensions)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:pipnn:euclidean:cell:128 -->
 </code></pre>
 </details>
 

@@ -32,6 +32,7 @@ use crate::utils::k_means_utils::{
 };
 use crate::utils::nndescent_utils::SENTINEL_PID;
 use crate::utils::verbosity::BuildLog;
+use crate::utils::SEED_MIX_32;
 
 /// [`SENTINEL_PID`] as stored in the `u32` global graph.
 const SENTINEL: u32 = SENTINEL_PID as u32;
@@ -617,7 +618,7 @@ where
             refine_knn: refine_knn.unwrap_or(0),
             // Vary per cluster, otherwise every cluster draws the same random
             // graph and the same forest hyperplanes.
-            seed: seed.wrapping_add(c.wrapping_mul(0x9E3779B9)),
+            seed: seed.wrapping_add(c.wrapping_mul(SEED_MIX_32 as usize)),
             use_cosine,
         };
 

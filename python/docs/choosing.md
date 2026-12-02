@@ -16,8 +16,9 @@ Beyond that:
   building an approximate index starts paying for itself is further out than
   you'd guess. Measure it on your data rather than assuming.
 - **You want the full self-kNN graph**, as for UMAP or a scanpy neighbourhood
-  graph: `NNDescentIndex`, then `extract_knn()`. It converges on the graph
-  directly instead of searching for something it already has.
+  graph: `knn_graph_nndescent()`, or `knn_graph_nndescent_gpu()` on a GPU. They
+  run NN-Descent's graph-only build and keep no index. If you also want to
+  query the graph later, `NNDescentIndex` and then `extract_knn()`.
 - **You need exactness but brute force is too slow**: `KmknnIndex`. Recall is 1
   by construction. The triangle-inequality bounds go slack as the
   dimensionality climbs: on the benchmark runs it queries 8.5x faster than
@@ -28,7 +29,7 @@ Beyond that:
   of the approximate indices and the two knobs (`nlist`, `nprobe`) are easy to
   reason about.
 - **You have a GPU and n is large**: `CagraGpuIndex`. See [GPU](gpu.md).
-- **You need Manhattan**: that rules out twenty-two of them. See the table.
+- **You need Manhattan**: that rules out twenty-three of them. See the table.
 
 ## The table
 
@@ -39,6 +40,7 @@ Beyond that:
 | `HnswIndex` | no | layered proximity graph | yes | `ef_search` |
 | `VamanaIndex` | no | flat navigable graph | yes | `ef_search` |
 | `NsgIndex` | no | pruned monotonic graph | yes | `ef_search` |
+| `PipnnIndex` | no | flat graph from leaf GEMMs, no beam searches | no | `ef_search` |
 | `RnnDescentIndex` | no | graph, pruned during descent | yes | `ef_search` |
 | `NNDescentIndex` | no | kNN graph | yes | `ef_search` |
 | `IvfIndex` | no | k-means Voronoi cells | no | `nprobe` |
@@ -96,6 +98,12 @@ It is the sparsest of the graph indices, but only of those: `IvfIndex`,
 inside the graph family and not outside it. On the gaussian runs NSG queries in
 93.76 ms at recall 0.9957, which `KmknnIndex` (78.45 ms, recall 1.0) and
 `IvfIndex` (87.57 ms, 0.9996) both beat on either axis.
+
+**`PipnnIndex`** builds a flat graph like Vamana's without a single beam
+search: overlapping leaves from ball carving, one GEMM per leaf, then pruning.
+That makes it the graph index to reach for when the build is the cost, at large
+n and high dimension. Queries walk it like Vamana. `leaf_k` and `fanout` trade
+build time for graph quality, `ef_search` is the query knob. No Manhattan.
 
 **`RnnDescentIndex`** folds the pruning into the descent loop, so one pass hands
 back a graph that's already search-ready and no intermediate kNN graph is ever

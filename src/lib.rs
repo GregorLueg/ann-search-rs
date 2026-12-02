@@ -73,12 +73,12 @@ use crate::serialise::IndexIo;
 
 use crate::cpu::{
     annoy::*, ball_tree::*, exhaustive::*, hnsw::*, ivf::*, kd_forest::*, kmknn::*, lsh::*,
-    nndescent::*, nsg::*, rnn_descent::*, soar::*, vamana::*,
+    nndescent::*, nsg::*, pipnn::*, rnn_descent::*, soar::*, vamana::*,
 };
 use crate::prelude::*;
 use crate::utils::nndescent_utils::ApplySortedUpdates;
-use crate::utils::pack_knn_results;
 use crate::utils::verbosity::QueryProgress;
+use crate::utils::{check_n_samples, pack_knn_results};
 
 #[cfg(feature = "binary")]
 use faer_traits::ComplexField;
@@ -119,23 +119,6 @@ const MAX_SAMPLES_U32: usize = u32::MAX as usize - 1;
 /// the top bit of the id and reserves `SENTINEL_PID` (see
 /// `utils/nndescent_utils.rs`) for empty slots.
 const MAX_SAMPLES_NND: usize = (u32::MAX >> 1) as usize - 1;
-
-/// Guard against datasets the `u32` ids cannot address
-///
-/// ### Params
-///
-/// * `n` - Number of samples
-/// * `max` - Largest supported number of samples
-///
-/// ### Returns
-///
-/// `Ok(())` if `n <= max`, otherwise [`AnnSearchErrors::TooManySamples`].
-fn check_n_samples(n: usize, max: usize) -> Result<(), AnnSearchErrors> {
-    if n > max {
-        return Err(AnnSearchErrors::TooManySamples { n, max });
-    }
-    Ok(())
-}
 
 /// Helper function to execute parallel queries across samples
 ///
@@ -1714,6 +1697,110 @@ pub fn query_vamana_self<T>(
 where
     T: AnnSearchFloat,
     VamanaIndex<T>: VamanaState<T>,
+{
+    index.generate_knn(k, ef_search, return_dist, verbosity)
+}
+
+///////////
+// PiPNN //
+///////////
+
+/// Build a PiPNN index
+///
+/// Partitions the data into overlapping leaves by randomised ball carving,
+/// links every point to its nearest in-leaf neighbours via one GEMM per leaf,
+/// prunes the candidates per node with HashPrune and finishes with a
+/// RobustPrune. No beam searches during the build, and the result is
+/// deterministic for a seed.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `params` - Build parameters; `None` for the defaults
+/// * `dist_metric` - "euclidean" or "cosine"
+/// * `seed` - Random seed
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The built index, or an error for Manhattan, a bad parameter or too many
+/// samples (none, or 2^31 or more).
+pub fn build_pipnn_index<T>(
+    mat: impl AnnMatrix<T>,
+    params: Option<PipnnParams>,
+    dist_metric: &str,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<PipnnIndex<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let mat = mat.into_row_major();
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    PipnnIndex::build(mat, metric, &params.unwrap_or_default(), seed, verbosity)
+}
+
+/// Query a PiPNN index
+///
+/// ### Params
+///
+/// * `query_mat` - Queries as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built index.
+/// * `k` - Number of neighbours to return.
+/// * `ef_search` - Beam width; `None` for the default.
+/// * `return_dist` - Whether to return distances.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`.
+pub fn query_pipnn_index<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &PipnnIndex<T>,
+    k: usize,
+    ef_search: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let (queries, nq, dim) = query_mat.into_row_major();
+
+    query_parallel("PiPNN index", nq, return_dist, verbosity, |i| {
+        index.query(&queries[i * dim..(i + 1) * dim], k, ef_search)
+    })
+}
+
+/// Self-query a PiPNN index to generate a full kNN graph
+///
+/// Each search starts at the point itself rather than at the medoid.
+///
+/// ### Params
+///
+/// * `index` - Reference to the built index.
+/// * `k` - Number of neighbours to return, the point itself included.
+/// * `ef_search` - Beam width; `None` for the default.
+/// * `return_dist` - Whether to return distances.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`.
+pub fn query_pipnn_self<T>(
+    index: &PipnnIndex<T>,
+    k: usize,
+    ef_search: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
 {
     index.generate_knn(k, ef_search, return_dist, verbosity)
 }

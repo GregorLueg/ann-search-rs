@@ -65,6 +65,11 @@ that.
 | `RnnDescentIndex` | Builds and prunes in one pass, no intermediate kNN graph. |
 | `VamanaIndex` | DiskANN-style flat graph. |
 | `NsgIndex` | Navigating spreading-out graph. |
+| `PipnnIndex` | Flat graph built from leaf GEMMs, no beam searches. Cheapest graph build. No Manhattan. |
+
+For the self-kNN graph alone (UMAP, Leiden), `knn_graph_nndescent()` and its
+GPU and MLX counterparts `knn_graph_nndescent_gpu()` and
+`knn_graph_nndescent_mlx()` skip the index: data in, `(distances, indices)` out.
 
 Every index that trains k-means cells (`KmknnIndex`, `IvfIndex`, `SoarIndex`, the
 IVF-family quantised indices, `IvfGpuIndex`, `IvfMlxIndex`) uses e-means by

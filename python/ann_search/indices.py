@@ -11,6 +11,7 @@ defaults rather than invented; see ``examples/gridsearch_*.rs`` and
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, ClassVar
 
 import numpy as np
@@ -560,6 +561,97 @@ class NsgIndex(BaseAnnIndex):
             l_build=self.l_build,
             c=self.c,
             knn_k=self.knn_k,
+            seed=self.seed,
+            verbose=self.verbose,
+        )
+
+
+class PipnnIndex(BaseAnnIndex):
+    """PiPNN graph: a flat navigable graph built without beam searches.
+
+    Ball carving splits the data into overlapping leaves, one GEMM per leaf
+    links each point to its nearest in-leaf neighbours, HashPrune keeps a
+    bounded candidate reservoir per node and a final RobustPrune leaves at most
+    `r` edges. The build is deterministic for a seed. Queries walk the graph
+    like `VamanaIndex`. Manhattan is not supported.
+
+    Args:
+        n_neighbors: Neighbours per query, and the default ``k`` for
+            `kneighbors`.
+        metric: ``"euclidean"``/``"l2"``, ``"sqeuclidean"`` or ``"cosine"``.
+        r: Maximum out-degree. The memory knob.
+        alpha: RobustPrune slack on squared distances. Above 1 keeps longer
+            edges, which is what makes the graph navigable from far away.
+        leaf_k: Nearest in-leaf neighbours each point sends, both ways. The
+            main build-quality knob.
+        c_max: Largest leaf. Bigger leaves mean bigger GEMMs and more candidate
+            pairs per point.
+        c_min: Partition children smaller than this are merged.
+        l_max: Candidate reservoir slots per node, at most 255.
+        fanout: Leaders each point joins at each recursion depth. More overlap
+            between leaves buys recall for build time.
+        replicas: Independent partitions streamed into the same reservoirs.
+        random_links: Random candidates added to each node's final prune, so
+            well-separated clusters stay connected.
+        ef_search: Beam width at query time, the recall knob. ``None`` defaults
+            to 75, and any value is raised to ``k``. Search-time: override it
+            per call as ``index.kneighbors(ef_search=200)``.
+        seed: Fixes the partition and so the graph.
+        verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Prints to the
+            process stdout, not ``sys.stdout``; in Jupyter that is the
+            terminal running the kernel.
+    """
+
+    _HANDLE = _core.Pipnn
+    _SUPPORTED_METRICS: ClassVar[frozenset[str]] = NO_MANHATTAN
+    _SEARCH_KNOBS: ClassVar[tuple[str, ...]] = ("ef_search",)
+
+    @beartype
+    def __init__(
+        self,
+        n_neighbors: int = 15,
+        metric: str = "euclidean",
+        r: int = 32,
+        alpha: float = 1.2,
+        leaf_k: int = 3,
+        c_max: int = 512,
+        c_min: int = 128,
+        l_max: int = 64,
+        fanout: Sequence[int] = (8, 2),
+        replicas: int = 1,
+        random_links: int = 4,
+        ef_search: int | None = None,
+        seed: int = 42,
+        verbose: int = 0,
+    ) -> None:
+        self.n_neighbors = n_neighbors
+        self.metric = metric
+        self.r = r
+        self.alpha = alpha
+        self.leaf_k = leaf_k
+        self.c_max = c_max
+        self.c_min = c_min
+        self.l_max = l_max
+        self.fanout = fanout
+        self.replicas = replicas
+        self.random_links = random_links
+        self.ef_search = ef_search
+        self.seed = seed
+        self.verbose = verbose
+
+    def _build(self, x: np.ndarray) -> Any:
+        return _core.Pipnn.build(
+            x,
+            metric=self._core_metric,
+            r=self.r,
+            alpha=self.alpha,
+            leaf_k=self.leaf_k,
+            c_max=self.c_max,
+            c_min=self.c_min,
+            l_max=self.l_max,
+            fanout=list(self.fanout),
+            replicas=self.replicas,
+            random_links=self.random_links,
             seed=self.seed,
             verbose=self.verbose,
         )

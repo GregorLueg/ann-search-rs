@@ -25,7 +25,9 @@ from beartype import beartype
 
 from . import _ann_search as _core
 from ._base import BaseAnnIndex, ExtractKnnMixin
-from ._metrics import NO_MANHATTAN
+from ._metrics import NO_MANHATTAN, resolve_metric
+from ._validate import check_matrix
+from .knn_graph import core_k, finish
 
 if TYPE_CHECKING:
     from ._ann_search import _GpuHandle
@@ -315,3 +317,82 @@ class CagraGpuIndex(ExtractKnnMixin, _BaseGpuIndex):
             seed=self.seed,
             verbose=self.verbose,
         )
+
+
+@beartype
+def knn_graph_nndescent_gpu(
+    X: Any,
+    n_neighbors: int = 15,
+    *,
+    metric: str = "euclidean",
+    include_self: bool = True,
+    return_distance: bool = True,
+    build_k: int | None = None,
+    max_iters: int | None = None,
+    n_trees: int | None = None,
+    delta: float | None = None,
+    rho: float | None = None,
+    refine_knn: int | None = None,
+    n_clusters: int | None = None,
+    sample_frac: float | None = None,
+    n_assign: int | None = None,
+    seed: int = 42,
+    verbose: int = 0,
+) -> tuple[np.ndarray, np.ndarray] | np.ndarray:
+    """Self-kNN graph by NN-Descent on the GPU, without building an index.
+
+    The graph-only counterpart of `CagraGpuIndex`: no CAGRA prune, no
+    navigational graph, nothing left on the device afterwards. A dataset too
+    large for one device binding is split into overlapping k-means clusters,
+    each descended on its own and merged on the host; below that limit the
+    build runs in one piece and the three cluster knobs do nothing.
+
+    Args:
+        X: Samples by features. Cast to float32.
+        n_neighbors: Row length, the self-edge included when `include_self`
+            is set, matching `kneighbors`.
+        metric: ``"euclidean"``/``"l2"``, ``"sqeuclidean"`` or ``"cosine"``.
+        include_self: Whether row ``i`` starts with ``i`` at distance zero.
+        return_distance: Whether to return distances alongside indices.
+        build_k: Working degree the descent keeps. ``None`` defaults to
+            ``1.5 * k``.
+        max_iters: Descent iteration cap. ``None`` defaults to 15.
+        n_trees: Random projection trees seeding the graph. ``None`` sizes
+            the forest from ``n``.
+        delta: Convergence threshold. ``None`` defaults to 0.001.
+        rho: Local-join sampling rate. ``None`` defaults to 1.0, no sampling.
+        refine_knn: Two-hop refinement sweeps. ``None`` defaults to 0.
+        n_clusters: Clusters for the split build. ``None`` plans the count
+            from the device limits.
+        sample_frac: Fraction of the data the cluster centroids train on.
+            ``None`` defaults to 0.1.
+        n_assign: Clusters each point joins. ``None`` defaults to 2; 1
+            removes the overlap.
+        seed: Fixes the seed graph and the sampling.
+        verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Prints to the
+            process stdout, not ``sys.stdout``.
+
+    Returns:
+        ``(distances, indices)`` of shape ``(n, n_neighbors)``, or just
+        ``indices`` when `return_distance` is False.
+    """
+    core_metric, sqrt = resolve_metric(metric, NO_MANHATTAN)
+    out = _core.knn_graph_nndescent_gpu(
+        check_matrix(X, dtype=_GPU_DTYPE),
+        metric=core_metric,
+        k=core_k(n_neighbors, include_self),
+        include_self=include_self,
+        return_distance=return_distance,
+        build_k=build_k,
+        max_iters=max_iters,
+        n_trees=n_trees,
+        delta=delta,
+        rho=rho,
+        refine_knn=refine_knn,
+        n_clusters=n_clusters,
+        sample_frac=sample_frac,
+        n_assign=n_assign,
+        seed=seed,
+        verbose=verbose,
+    )
+    return finish(out, sqrt)

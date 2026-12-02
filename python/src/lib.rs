@@ -28,6 +28,7 @@ mod error;
 mod gpu_probe;
 mod handle;
 mod kmeans;
+mod knn_graph;
 mod pool;
 mod quant;
 mod state;
@@ -52,6 +53,7 @@ mod kmknn;
 mod lsh;
 mod nndescent;
 mod nsg;
+mod pipnn;
 mod rnn_descent;
 mod soar;
 mod vamana;
@@ -144,6 +146,8 @@ fn _ann_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(datasets::make_cell_embeddings, m)?)?;
     m.add_function(wrap_pyfunction!(datasets::subsample_queries, m)?)?;
 
+    m.add_function(wrap_pyfunction!(knn_graph::knn_graph_nndescent, m)?)?;
+
     m.add_class::<annoy::PyAnnoy>()?;
     m.add_class::<ball_tree::PyBallTree>()?;
     m.add_class::<exhaustive::PyExhaustive>()?;
@@ -154,6 +158,7 @@ fn _ann_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<lsh::PyLsh>()?;
     m.add_class::<nndescent::PyNnDescent>()?;
     m.add_class::<nsg::PyNsg>()?;
+    m.add_class::<pipnn::PyPipnn>()?;
     m.add_class::<rnn_descent::PyRnnDescent>()?;
     m.add_class::<soar::PySoar>()?;
     m.add_class::<vamana::PyVamana>()?;
@@ -178,6 +183,7 @@ fn _ann_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<cagra_gpu::PyCagraGpu>()?;
         m.add_class::<exhaustive_gpu::PyExhaustiveGpu>()?;
         m.add_class::<ivf_gpu::PyIvfGpu>()?;
+        m.add_function(wrap_pyfunction!(knn_graph::knn_graph_nndescent_gpu, m)?)?;
     }
 
     #[cfg(mlx_available)]
@@ -185,6 +191,7 @@ fn _ann_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<cagra_mlx::PyCagraMlx>()?;
         m.add_class::<exhaustive_mlx::PyExhaustiveMlx>()?;
         m.add_class::<ivf_mlx::PyIvfMlx>()?;
+        m.add_function(wrap_pyfunction!(knn_graph::knn_graph_nndescent_mlx, m)?)?;
     }
 
     Ok(())

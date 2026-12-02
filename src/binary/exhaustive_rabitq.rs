@@ -563,6 +563,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::SEED_MIX;
     use faer::Mat;
     use tempfile::TempDir;
 
@@ -579,7 +580,7 @@ mod tests {
     /// Clustered Gaussian-ish data at a dimensionality where the encoder picks
     /// the Hadamard rotation, so the padded code path is actually exercised.
     fn clustered(n: usize, dim: usize, n_clusters: usize, seed: u64) -> Mat<f32> {
-        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut state = seed.wrapping_mul(SEED_MIX) | 1;
         let mut next = move || {
             state ^= state << 13;
             state ^= state >> 7;

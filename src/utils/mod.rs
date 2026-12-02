@@ -2,10 +2,12 @@
 //! calculations, to highly optimised k-means clustering to structure to be
 //! kept on the heap, shared traits, etd.
 
+pub mod ball_carving;
 pub mod dist;
 pub mod e_means;
 pub mod gemm;
 pub mod graph_utils;
+pub mod hash_prune;
 pub mod heap_structs;
 pub mod hnsw_graph;
 pub mod input;
@@ -31,6 +33,18 @@ use std::collections::BinaryHeap;
 use std::iter::Sum;
 
 use crate::prelude::*;
+
+////////////
+// Consts //
+////////////
+
+/// `2^64 / phi`, the SplitMix64 increment and Fibonacci-hashing multiplier.
+/// Odd, so multiplying by it is a bijection on `u64` that spreads nearby
+/// integers (seeds, ids, slot indices) across the whole range.
+pub(crate) const SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// `2^32 / phi`, the 32-bit counterpart of [`SEED_MIX`].
+pub(crate) const SEED_MIX_32: u32 = 0x9E37_79B9;
 
 /////////////
 // Helpers //
@@ -143,6 +157,39 @@ pub(crate) fn permute_rows_in_place<T: Copy>(data: &mut [T], dim: usize, order: 
             dst = src;
         }
     }
+}
+
+/// Copy the given rows into one contiguous row-major block.
+///
+/// ### Params
+///
+/// * `data` - Flattened row-major rows
+/// * `dim` - Elements per row
+/// * `ids` - Rows to copy, in order
+/// * `out` - Cleared, then filled with `ids.len() * dim` elements
+pub(crate) fn gather_rows_into<T: Copy>(data: &[T], dim: usize, ids: &[u32], out: &mut Vec<T>) {
+    out.clear();
+    out.reserve(ids.len() * dim);
+    for &i in ids {
+        out.extend_from_slice(&data[i as usize * dim..(i as usize + 1) * dim]);
+    }
+}
+
+/// Guard against datasets the `u32` ids cannot address
+///
+/// ### Params
+///
+/// * `n` - Number of samples
+/// * `max` - Largest supported number of samples
+///
+/// ### Returns
+///
+/// `Ok(())` if `n <= max`, otherwise [`AnnSearchErrors::TooManySamples`].
+pub(crate) fn check_n_samples(n: usize, max: usize) -> Result<(), AnnSearchErrors> {
+    if n > max {
+        return Err(AnnSearchErrors::TooManySamples { n, max });
+    }
+    Ok(())
 }
 
 ////////////////

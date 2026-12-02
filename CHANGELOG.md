@@ -3,6 +3,13 @@
 Changes to the `ann-search-rs` crate. The Python package `ann-search` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.13.2
+
+- New PiPNN graph index (`build_pipnn_index()`, `query_pipnn_index()`,
+  `query_pipnn_self()`), with save and load under `serialise`.
+- Faster Vamana builds, and so faster QG builds. Results can differ at the
+  same seed.
+
 ## 0.13.1
 
 - Faster CPU NN-Descent builds (`build_knn_graph_nndescent()`, the NN-Descent

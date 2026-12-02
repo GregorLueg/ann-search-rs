@@ -24,7 +24,7 @@ the [CHANGELOG](https://github.com/GregorLueg/ann-search-rs/blob/main/CHANGELOG.
 |---|---|---|
 | Exact | Exhaustive (GEMM), KmKnn | default |
 | Trees and hashing | Annoy, BallTree, Kd forest, LSH | default |
-| Graphs | HNSW, NN-Descent, Vamana, NSG, RNN-Descent | default |
+| Graphs | HNSW, NN-Descent, Vamana, NSG, RNN-Descent, PiPNN | default |
 | Clustered | IVF, SOAR | default |
 | Quantised | BF16, SQ8 (exhaustive, IVF, HNSW), PQ, OPQ, SOAR-PQ, SOAR-OPQ | `quantised` |
 | Binary | Bitwise (SimHash, PCA hashing, sign), RaBitQ (exhaustive, IVF, HNSW), TurboQuant, Quantised Graph | `binary` |
@@ -51,6 +51,11 @@ re-entering, NN-Descent hands back the graph it built anyway.
 If all you want is the kNN graph (UMAP, Leiden, anything single cell),
 `build_knn_graph_nndescent` and `build_knn_graph_nndescent_gpu` skip the index
 entirely: matrix in, flat `u32` graph out, nothing kept.
+
+PiPNN (Rubel et al., 2026) builds its graph without a single beam search: one
+GEMM per overlapping leaf, then pruning. It has the cheapest build of the graph
+indices in the benchmark tables at matching recall, and pulls further ahead at
+large n and high dimension. No Manhattan.
 
 ```rust
 use ann_search_rs::build_knn_graph_nndescent;

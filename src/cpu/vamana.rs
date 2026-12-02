@@ -9,6 +9,7 @@ use std::cell::{RefCell, UnsafeCell};
 use std::cmp::{Ordering, Reverse};
 use std::time::Instant;
 
+use crate::cpu::nndescent::permute_to_leaf_order;
 use crate::prelude::*;
 use crate::utils::dist::{cosine_distance_static, euclidean_distance_static};
 use crate::utils::graph_utils::SearchState;
@@ -24,6 +25,36 @@ thread_local! {
     static VAMANA_BUILD_STATE_F64: RefCell<SearchState<f64>> = RefCell::new(SearchState::new(1000));
     static VAMANA_SEARCH_STATE_F32: RefCell<SearchState<f32>> = RefCell::new(SearchState::new(1000));
     static VAMANA_SEARCH_STATE_F64: RefCell<SearchState<f64>> = RefCell::new(SearchState::new(1000));
+    static PRUNE_ORDER: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Low half of a prune sort key: the candidate's position in the pool.
+const POS_MASK: u64 = 0xFFFF_FFFF;
+
+/// Sort a prune pool by distance through packed integer keys.
+///
+/// Each key is the distance's `f32` bit pattern, mapped so unsigned order
+/// matches float order, above the candidate's pool position. Sorting `u64`s
+/// is much cheaper than sorting the `(distance, id)` tuples, and the pool is
+/// the visited set of a whole walk, so it is long. Ties, including those
+/// `f64` distances acquire by rounding to `f32`, resolve by pool position.
+///
+/// ### Params
+///
+/// * `candidates` - Candidate pool, at most `u32::MAX` entries
+/// * `order` - Overwritten with the sorted keys, one per candidate
+fn sort_order<T: AnnSearchFloat>(candidates: &[(OrderedFloat<T>, usize)], order: &mut Vec<u64>) {
+    order.clear();
+    order.extend(candidates.iter().enumerate().map(|(pos, &(d, _))| {
+        let bits = d.0.to_f32().unwrap_or(f32::INFINITY).to_bits();
+        let ordered = if bits >> 31 == 1 {
+            !bits
+        } else {
+            bits | (1 << 31)
+        };
+        ((ordered as u64) << 32) | pos as u64
+    }));
+    order.sort_unstable();
 }
 
 /// Default beam width for the first build pass.
@@ -55,8 +86,12 @@ fn resolve_l_build_pass1(l_build_pass1: Option<usize>, l_build: usize) -> usize 
 
 /// Construction-time graph wrapper
 struct VamanaConstructionGraph {
-    /// Each node gets a fixed array of size R. u32::MAX is the sentinel.
-    nodes: Vec<UnsafeCell<Vec<u32>>>,
+    /// One contiguous slot array, R slots per node in node order, so reading
+    /// a node's edges is one dependent load rather than two. u32::MAX is the
+    /// sentinel.
+    nodes: UnsafeCell<Vec<u32>>,
+    /// Number of nodes
+    n: usize,
     /// Striped spin-locks for concurrent edge updates during construction.
     /// Stripe count is independent of graph size, so memory overhead stays
     /// constant as the dataset grows.
@@ -86,13 +121,33 @@ impl VamanaConstructionGraph {
     ///
     /// Constructed self
     pub fn new(n: usize, r: usize, threads: usize) -> Self {
-        let nodes = (0..n).map(|_| UnsafeCell::new(vec![u32::MAX; r])).collect();
-
         Self {
-            nodes,
+            nodes: UnsafeCell::new(vec![u32::MAX; n * r]),
+            n,
             locks: StripedLocks::new(threads, r),
             r,
         }
+    }
+
+    /// Mutable view of a node's slot range.
+    ///
+    /// ### Params
+    ///
+    /// * `node_id` - The node
+    ///
+    /// ### Returns
+    ///
+    /// The node's R slots
+    ///
+    /// ### Safety
+    ///
+    /// Caller must hold the node's stripe lock or otherwise have exclusive
+    /// access to it. Slot ranges of different nodes are disjoint.
+    #[allow(clippy::mut_from_ref)]
+    #[inline]
+    unsafe fn slots_mut(&self, node_id: usize) -> &mut [u32] {
+        let base = (*self.nodes.get()).as_mut_ptr();
+        std::slice::from_raw_parts_mut(base.add(node_id * self.r), self.r)
     }
 
     /// Initialise the graph with random out-edges.
@@ -108,7 +163,7 @@ impl VamanaConstructionGraph {
     ///
     /// * `seed` - Base random seed for reproducible builds
     pub fn initialise_random(&self, seed: u64) {
-        let n = self.nodes.len();
+        let n = self.n;
         if n <= 1 {
             return;
         }
@@ -121,7 +176,7 @@ impl VamanaConstructionGraph {
 
             // SAFETY: the parallel iterator guarantees disjoint access; thread
             // `i` exclusively borrows `nodes[i]`.
-            let neighbors = unsafe { &mut *self.nodes[i].get() };
+            let neighbors = unsafe { self.slots_mut(i) };
 
             let mut count = 0;
             while count < actual_r {
@@ -153,7 +208,8 @@ impl VamanaConstructionGraph {
     /// or accept benign races.
     #[inline]
     pub unsafe fn get_neighbours_slice(&self, node_id: usize) -> &[u32] {
-        &*self.nodes[node_id].get()
+        let base = (*self.nodes.get()).as_ptr();
+        std::slice::from_raw_parts(base.add(node_id * self.r), self.r)
     }
 
     /// Count the number of actual (non-sentinel) neighbours for a node.
@@ -171,7 +227,7 @@ impl VamanaConstructionGraph {
     /// Number of valid (non-u32::MAX) entries
     #[inline]
     pub unsafe fn degree(&self, node_id: usize) -> usize {
-        let edges = &*self.nodes[node_id].get();
+        let edges = self.get_neighbours_slice(node_id);
         edges.iter().position(|&e| e == u32::MAX).unwrap_or(self.r)
     }
 
@@ -192,19 +248,13 @@ impl VamanaConstructionGraph {
     /// Convert the construction graph into a single flat `Vec<u32>` for
     /// queries.
     ///
-    /// Consumes the construction graph. The resulting flat layout has each
-    /// node's R-sized slot range stored contiguously in node-id order,
-    /// suitable for cache-friendly query traversal.
+    /// Consumes the construction graph and hands its slot array over as is.
     ///
     /// ### Returns
     ///
     /// Flattened neighbour array of size `n * r`
     pub fn into_flat(self) -> Vec<u32> {
-        let mut flat = Vec::with_capacity(self.nodes.len() * self.r);
-        for cell in self.nodes {
-            flat.extend(cell.into_inner());
-        }
-        flat
+        self.nodes.into_inner()
     }
 
     /// Set neighbours assuming the stripe lock is already held.
@@ -220,7 +270,7 @@ impl VamanaConstructionGraph {
     #[inline]
     pub fn set_neighbours_unsafe(&self, node_id: usize, neighbours: &[u32]) {
         unsafe {
-            let edges = &mut *self.nodes[node_id].get();
+            let edges = self.slots_mut(node_id);
             for i in 0..self.r {
                 edges[i] = if i < neighbours.len() {
                     neighbours[i]
@@ -243,7 +293,7 @@ impl VamanaConstructionGraph {
     #[inline]
     pub fn add_neighbour_unsafe(&self, node_id: usize, neighbour: u32) {
         unsafe {
-            let edges = &mut *self.nodes[node_id].get();
+            let edges = self.slots_mut(node_id);
             for i in 0..self.r {
                 if edges[i] == u32::MAX {
                     edges[i] = neighbour;
@@ -482,7 +532,12 @@ where
         verbosity: Verbosity,
     ) -> Self {
         let log = BuildLog::new("Vamana index", verbosity);
-        let (vectors_flat, n, dim) = data.into_row_major();
+        let (mut vectors_flat, n, dim) = data.into_row_major();
+
+        // The walks gather rows at random; building on rows in RP-tree leaf
+        // order puts graph neighbours near each other in memory. Undone on
+        // return, so the index is indistinguishable from an unpermuted build.
+        let new_to_old = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
 
         let medoid = compute_medoid(&vectors_flat, n, dim, metric);
 
@@ -533,23 +588,35 @@ where
                 Self::with_build_state(|state_cell| {
                     let mut state = state_cell.borrow_mut();
 
-                    // 1.) beam search from medoid to target `p` -> leaves up to
-                    // L_build candidates in `scratch_working`
-                    index.beam_search_build(p, medoid as usize, l_build, &build_graph, &mut state);
+                    // 1.) beam search from medoid to target `p` -> leaves every
+                    // visited node in `scratch_working`. Pass 2 also seeds the
+                    // beam with p's pass-1 edges, which already sit near p.
+                    let seeded = pass > 0;
+                    index.beam_search_build(
+                        p,
+                        medoid as usize,
+                        l_build,
+                        seeded,
+                        &build_graph,
+                        &mut state,
+                    );
 
-                    // 2.) add p's current neighbours to the candidate pool
+                    // 2.) add p's current neighbours to the candidate pool,
+                    // unless the walk was seeded with them
                     let scratch = &mut state.scratch_working;
 
-                    // SAFETY: benign race -- we only read p's own edges and
-                    // the parallel iterator guarantees no other thread writes
-                    // to p at this point.
-                    let current_out_edges = unsafe { build_graph.get_neighbours_slice(p) };
-                    for &nbr in current_out_edges {
-                        if nbr == u32::MAX {
-                            break;
+                    if !seeded {
+                        // SAFETY: benign race -- we only read p's own edges
+                        // and the parallel iterator guarantees no other thread
+                        // writes to p at this point.
+                        let current_out_edges = unsafe { build_graph.get_neighbours_slice(p) };
+                        for &nbr in current_out_edges {
+                            if nbr == u32::MAX {
+                                break;
+                            }
+                            let dist = index.distance(p, nbr as usize);
+                            scratch.push((OrderedFloat(dist), nbr as usize));
                         }
-                        let dist = index.distance(p, nbr as usize);
-                        scratch.push((OrderedFloat(dist), nbr as usize));
                     }
 
                     // 3.) robust prune to select the best R out-edges
@@ -607,10 +674,46 @@ where
             }
         }
 
-        index.graph = build_graph.into_flat();
+        index.restore_order(build_graph.into_flat(), &new_to_old);
         log.finish();
 
         index
+    }
+
+    /// Undo the build's leaf-order row permutation.
+    ///
+    /// Moves the rows and norms back to input order and relabels the graph,
+    /// so ids handed out by queries are input row indices.
+    ///
+    /// ### Params
+    ///
+    /// * `graph` - Flat construction graph in permuted ids, `n * r` slots
+    /// * `new_to_old` - Input row of each permuted row
+    fn restore_order(&mut self, graph: Vec<u32>, new_to_old: &[u32]) {
+        let (n, r) = (self.n, self.r);
+        let mut old_to_new = vec![0u32; n];
+        for (new, &old) in new_to_old.iter().enumerate() {
+            old_to_new[old as usize] = new as u32;
+        }
+        permute_rows_in_place(&mut self.vectors_flat, self.dim, &old_to_new);
+        if !self.norms.is_empty() {
+            permute_rows_in_place(&mut self.norms, 1, &old_to_new);
+        }
+
+        let mut out = vec![u32::MAX; n * r];
+        out.par_chunks_mut(r.max(1))
+            .enumerate()
+            .for_each(|(old, row)| {
+                let new = old_to_new[old] as usize;
+                for (slot, &e) in row.iter_mut().zip(&graph[new * r..(new + 1) * r]) {
+                    if e == u32::MAX {
+                        break;
+                    }
+                    *slot = new_to_old[e as usize];
+                }
+            });
+        self.graph = out;
+        self.medoid = new_to_old[self.medoid as usize];
     }
 
     /// Calculate distance between two indexed points.
@@ -643,11 +746,19 @@ where
     /// prune occludes; the long-range nodes the descent passed through fill the
     /// degree, and a wider beam would evict them.
     ///
+    /// Seeding the beam with the target's own out-edges, once they are no
+    /// longer random, fills it with near candidates from the start, so far
+    /// nodes on the way down from the medoid are rejected rather than accepted
+    /// and later evicted. The medoid stays the first entry, so the descent
+    /// still contributes to the pool.
+    ///
     /// ### Params
     ///
     /// * `target_node` - The target node
     /// * `entry_node` - The medoid of the data
     /// * `l_build` - Beam width during candidate building
+    /// * `seed_own_edges` - Also start from the target's current out-edges,
+    ///   which then land in the pool as well
     /// * `build_graph` - Reference to the construction graph
     /// * `state` - Mutable SearchState for that thread
     fn beam_search_build(
@@ -655,10 +766,20 @@ where
         target_node: usize,
         entry_node: usize,
         l_build: usize,
+        seed_own_edges: bool,
         build_graph: &VamanaConstructionGraph,
         state: &mut SearchState<T>,
     ) {
-        state.reset(self.n);
+        // Every node the last walk marked is still in the pool, so unmarking
+        // those is a full clear at a fraction of a sweep over the bitset.
+        if state.visited.len() < self.n {
+            state.reset(self.n);
+        } else {
+            for &(_, id) in &state.scratch_working {
+                state.visited.set(id, false);
+            }
+            state.scratch_working.clear();
+        }
         state.beam.reset(l_build);
 
         state.mark_visited(entry_node);
@@ -667,6 +788,24 @@ where
         state
             .scratch_working
             .push((OrderedFloat(entry_dist), entry_node));
+
+        if seed_own_edges {
+            // SAFETY: benign race, as for every unlocked neighbour read here
+            let own = unsafe { build_graph.get_neighbours_slice(target_node) };
+            for &nbr in own {
+                if nbr == u32::MAX {
+                    break;
+                }
+                let n_idx = nbr as usize;
+                if state.is_visited(n_idx) {
+                    continue;
+                }
+                state.mark_visited(n_idx);
+                let dist = self.distance(target_node, n_idx);
+                state.beam.insert(dist, nbr);
+                state.scratch_working.push((OrderedFloat(dist), n_idx));
+            }
+        }
 
         while let Some((_, current_id)) = state.beam.next_unexpanded() {
             let neighbours = unsafe { build_graph.get_neighbours_slice(current_id as usize) };
@@ -712,19 +851,22 @@ where
     /// ### Params
     ///
     /// * `base_node` - The node for which to prune the candidates
-    /// * `candidates` - Mutable reference to the current candidates
+    /// * `candidates` - Candidate pool, unsorted
     /// * `alpha` - Alpha parameter
     /// * `max_degree` - Maximum degree
+    ///
+    /// ### Returns
+    ///
+    /// Selected neighbour ids, nearest first
     fn robust_prune(
         &self,
         base_node: usize,
-        candidates: &mut [(OrderedFloat<T>, usize)],
+        candidates: &[(OrderedFloat<T>, usize)],
         alpha: f32,
         max_degree: usize,
     ) -> Vec<u32> {
-        // Full tuple, not just the distance: ties resolve towards the smaller
-        // id so the selected set is reproducible across runs and thread counts.
-        candidates.sort_unstable();
+        let mut order = PRUNE_ORDER.take();
+        sort_order(candidates, &mut order);
 
         let mut selected: Vec<u32> = Vec::with_capacity(max_degree);
         let alpha_t = T::from_f32(alpha).unwrap();
@@ -732,7 +874,8 @@ where
         let has_norms = !self.norms.is_empty();
         let mut previous = usize::MAX;
 
-        for &(cand_dist, cand_id) in candidates.iter() {
+        for &key in &order {
+            let (cand_dist, cand_id) = candidates[(key & POS_MASK) as usize];
             if cand_id == base_node {
                 continue;
             }
@@ -791,6 +934,7 @@ where
             }
         }
 
+        PRUNE_ORDER.set(order);
         selected
     }
 
@@ -1251,7 +1395,7 @@ mod tests {
         // from nodes the walk touched beyond the `l_build` nearest.
         let (n, dim, r, l_build) = (500usize, 8usize, 32usize, 16usize);
 
-        let mut state_rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut state_rng = SEED_MIX;
         let mat = Mat::from_fn(n, dim, |_, _| {
             state_rng ^= state_rng << 13;
             state_rng ^= state_rng >> 7;
@@ -1265,7 +1409,7 @@ mod tests {
 
         VamanaIndex::<f32>::with_build_state(|cell| {
             let mut state = cell.borrow_mut();
-            index.beam_search_build(3, index.medoid as usize, l_build, &graph, &mut state);
+            index.beam_search_build(3, index.medoid as usize, l_build, false, &graph, &mut state);
 
             assert!(
                 state.scratch_working.len() > l_build,

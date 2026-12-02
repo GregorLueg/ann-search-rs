@@ -725,6 +725,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::SEED_MIX;
     use faer::Mat;
     use tempfile::TempDir;
 
@@ -732,7 +733,7 @@ mod tests {
     /// nearest neighbour to a stored vector is unambiguously itself.
     fn test_data(n: usize, dim: usize) -> Mat<f32> {
         Mat::from_fn(n, dim, |i, j| {
-            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            let mut x = (i as u64).wrapping_mul(SEED_MIX)
                 ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
                 ^ 0x1234_5678_9ABC_DEF0;
             x ^= x >> 33;

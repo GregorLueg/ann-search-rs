@@ -368,13 +368,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::SEED_MIX_32;
     use approx::assert_relative_eq;
 
     /// Five clusters, each pointing in its own direction in feature space.
     /// Direction matters: a generator that varies only the magnitude leaves
     /// every row parallel once normalised, and cosine cannot separate them.
     fn blobs<T: AnnSearchFloat>(n: usize, dim: usize) -> Vec<T> {
-        let mut s = 0x9E3779B9u64;
+        let mut s = SEED_MIX_32 as u64;
         let mut next = move || {
             s ^= s << 13;
             s ^= s >> 7;

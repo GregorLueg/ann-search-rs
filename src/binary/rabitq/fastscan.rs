@@ -383,10 +383,11 @@ pub fn score_sign_block(lut: &QueryLut, blocked: &[u8], block_idx: usize, out: &
 mod tests {
     use super::*;
     use crate::binary::turboquant::search::score_block_scalar;
+    use crate::utils::SEED_MIX;
 
     /// Deterministic pseudo-random floats in `[-0.5, 0.5)`.
     fn floats(n: usize, seed: u64) -> Vec<f32> {
-        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut state = seed.wrapping_mul(SEED_MIX) | 1;
         (0..n)
             .map(|_| {
                 state ^= state << 13;

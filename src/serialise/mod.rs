@@ -339,7 +339,7 @@ mod tests {
 
     use crate::cpu::{
         annoy::*, ball_tree::*, exhaustive::*, hnsw::*, ivf::*, kd_forest::*, kmknn::*, lsh::*,
-        nndescent::*, nsg::*, rnn_descent::*, soar::*, vamana::*,
+        nndescent::*, nsg::*, pipnn::*, rnn_descent::*, soar::*, vamana::*,
     };
     use crate::*;
 
@@ -553,6 +553,13 @@ mod tests {
         NsgIndex<f32>,
         |m| build_nsg_index(m, 16, 32, 64, 10, "euclidean", 1, Verbosity::Quiet).unwrap(),
         |i, q| unwrap_knn(query_nsg_index(q, i, K, None, true, Verbosity::Quiet))
+    );
+
+    round_trip!(
+        test_round_trip_pipnn,
+        PipnnIndex<f32>,
+        |m| build_pipnn_index(m, None, "euclidean", 1, Verbosity::Quiet).unwrap(),
+        |i, q| unwrap_knn(query_pipnn_index(q, i, K, None, true, Verbosity::Quiet))
     );
 
     round_trip!(
@@ -1955,6 +1962,15 @@ mod tests {
     );
 
     self_round_trip!(
+        test_self_round_trip_pipnn,
+        PipnnIndex<f32>,
+        |m| build_pipnn_index(m, None, "euclidean", 1, Verbosity::Quiet).unwrap(),
+        |i| query_pipnn_self(i, K, None, false, Verbosity::Quiet)
+            .unwrap()
+            .0
+    );
+
+    self_round_trip!(
         test_self_round_trip_rnn_descent,
         RnnDescentIndex<f32>,
         |m| build_rnn_descent_index(m, 8, 16, 2, 4, "euclidean", None, 1, Verbosity::Quiet)
@@ -2001,6 +2017,7 @@ mod tests {
             <NsgIndex<f32> as IndexIo>::KIND,
             <RnnDescentIndex<f32> as IndexIo>::KIND,
             <VamanaIndex<f32> as IndexIo>::KIND,
+            <PipnnIndex<f32> as IndexIo>::KIND,
         ];
 
         #[cfg(feature = "quantised")]

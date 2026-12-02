@@ -1,0 +1,3 @@
+library,method,param,build_s,self_s,total_s,peak_mib,recall
+ann_search_gpu,nndescent_graph,deg15,7.6248936250049155,0.0,7.6248936250049155,14598.631454467773,0.96718
+ann_search_gpu,nndescent_graph,deg30,17.97902983298991,0.0,17.97902983298991,14598.631454467773,0.9958333333333333
