@@ -1135,8 +1135,9 @@ is about when it isn't the right call.</p>
   building an approximate index starts paying for itself is further out than
   you'd guess. Measure it on your data rather than assuming.</li>
 <li><strong>You want the full self-kNN graph</strong>, as for UMAP or a scanpy neighbourhood
-  graph: <code>NNDescentIndex</code>, then <code>extract_knn()</code>. It converges on the graph
-  directly instead of searching for something it already has.</li>
+  graph: <code>knn_graph_nndescent()</code>, or <code>knn_graph_nndescent_gpu()</code> on a GPU. They
+  run NN-Descent's graph-only build and keep no index. If you also want to
+  query the graph later, <code>NNDescentIndex</code> and then <code>extract_knn()</code>.</li>
 <li><strong>You need exactness but brute force is too slow</strong>: <code>KmknnIndex</code>. Recall is 1
   by construction. The triangle-inequality bounds go slack as the
   dimensionality climbs: on the benchmark runs it queries 8.5x faster than
@@ -1147,7 +1148,7 @@ is about when it isn't the right call.</p>
   of the approximate indices and the two knobs (<code>nlist</code>, <code>nprobe</code>) are easy to
   reason about.</li>
 <li><strong>You have a GPU and n is large</strong>: <code>CagraGpuIndex</code>. See <a href="../gpu/">GPU</a>.</li>
-<li><strong>You need Manhattan</strong>: that rules out twenty-two of them. See the table.</li>
+<li><strong>You need Manhattan</strong>: that rules out twenty-three of them. See the table.</li>
 </ul>
 <h2 id="the-table">The table<a class="headerlink" href="#the-table" title="Permanent link">&para;</a></h2>
 <table>
@@ -1194,6 +1195,13 @@ is about when it isn't the right call.</p>
 <td>no</td>
 <td>pruned monotonic graph</td>
 <td>yes</td>
+<td><code>ef_search</code></td>
+</tr>
+<tr>
+<td><code>PipnnIndex</code></td>
+<td>no</td>
+<td>flat graph from leaf GEMMs, no beam searches</td>
+<td>no</td>
 <td><code>ef_search</code></td>
 </tr>
 <tr>
@@ -1392,6 +1400,11 @@ pays twice, and it is the most expensive graph index here to build.</p>
 inside the graph family and not outside it. On the gaussian runs NSG queries in
 93.76 ms at recall 0.9957, which <code>KmknnIndex</code> (78.45 ms, recall 1.0) and
 <code>IvfIndex</code> (87.57 ms, 0.9996) both beat on either axis.</p>
+<p><strong><code>PipnnIndex</code></strong> builds a flat graph like Vamana's without a single beam
+search: overlapping leaves from ball carving, one GEMM per leaf, then pruning.
+That makes it the graph index to reach for when the build is the cost, at large
+n and high dimension. Queries walk it like Vamana. <code>leaf_k</code> and <code>fanout</code> trade
+build time for graph quality, <code>ef_search</code> is the query knob. No Manhattan.</p>
 <p><strong><code>RnnDescentIndex</code></strong> folds the pruning into the descent loop, so one pass hands
 back a graph that's already search-ready and no intermediate kNN graph is ever
 materialised. That saves it the double build NSG pays, though HNSW still gets
