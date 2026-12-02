@@ -269,7 +269,7 @@ where
             .for_each(|(row, &cluster_id)| {
                 let centroid =
                     &centroids[cluster_id as usize * dim..(cluster_id as usize + 1) * dim];
-                row.iter_mut().zip(centroid).for_each(|(x, &c)| *x = *x - c);
+                row.iter_mut().zip(centroid).for_each(|(x, &c)| *x -= c);
             });
 
         // 4. train OPQ on residuals

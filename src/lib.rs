@@ -77,8 +77,8 @@ use crate::cpu::{
 };
 use crate::prelude::*;
 use crate::utils::nndescent_utils::ApplySortedUpdates;
-use crate::utils::pack_knn_results;
 use crate::utils::verbosity::QueryProgress;
+use crate::utils::{check_n_samples, pack_knn_results};
 
 #[cfg(feature = "binary")]
 use faer_traits::ComplexField;
@@ -119,23 +119,6 @@ const MAX_SAMPLES_U32: usize = u32::MAX as usize - 1;
 /// the top bit of the id and reserves `SENTINEL_PID` (see
 /// `utils/nndescent_utils.rs`) for empty slots.
 const MAX_SAMPLES_NND: usize = (u32::MAX >> 1) as usize - 1;
-
-/// Guard against datasets the `u32` ids cannot address
-///
-/// ### Params
-///
-/// * `n` - Number of samples
-/// * `max` - Largest supported number of samples
-///
-/// ### Returns
-///
-/// `Ok(())` if `n <= max`, otherwise [`AnnSearchErrors::TooManySamples`].
-fn check_n_samples(n: usize, max: usize) -> Result<(), AnnSearchErrors> {
-    if n > max {
-        return Err(AnnSearchErrors::TooManySamples { n, max });
-    }
-    Ok(())
-}
 
 /// Helper function to execute parallel queries across samples
 ///

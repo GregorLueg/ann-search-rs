@@ -12,6 +12,7 @@ use std::collections::BinaryHeap;
 use crate::prelude::*;
 use crate::utils::heap_structs::OrderedFloat;
 use crate::utils::nndescent_utils::SENTINEL_PID;
+use crate::utils::SEED_MIX;
 
 /// CSR leaves of one tree: `(leaf_points, leaf_offsets, n_leaves)`.
 pub(crate) type LeafStructure = (Vec<u32>, Vec<u32>, usize);
@@ -258,8 +259,7 @@ pub(crate) fn forest_projections<T: AnnSearchFloat>(
     let mut projections_flat = vec![T::zero(); n_trees * max_depth * dim_padded];
     let mut tree_level_vecs: Vec<Vec<Vec<T>>> = Vec::with_capacity(n_trees);
     for tree_idx in 0..n_trees {
-        let tree_seed =
-            (seed as u64).wrapping_add((tree_idx as u64).wrapping_mul(0x9E3779B97F4A7C15u64));
+        let tree_seed = (seed as u64).wrapping_add((tree_idx as u64).wrapping_mul(SEED_MIX));
         let mut level_vecs: Vec<Vec<T>> = Vec::with_capacity(max_depth);
         for level in 0..max_depth {
             let level_seed =

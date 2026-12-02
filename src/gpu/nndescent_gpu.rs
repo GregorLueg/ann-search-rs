@@ -43,7 +43,7 @@ use std::borrow::Cow;
 use std::time::Instant;
 use thousands::*;
 
-use crate::cpu::nndescent::leaf_order;
+use crate::cpu::nndescent::permute_to_leaf_order;
 use crate::cpu::vamana::compute_medoid;
 use crate::gpu::cagra_gpu_search::*;
 use crate::gpu::forest_gpu::*;
@@ -55,6 +55,7 @@ use crate::utils::permute_rows_in_place;
 use crate::utils::rp_forest::unpermute_knn_rows;
 pub use crate::utils::rp_forest::{compact_knn_rows, default_forest_trees};
 use crate::utils::verbosity::BuildLog;
+use crate::utils::SEED_MIX_32;
 
 ///////////
 // Const //
@@ -2748,12 +2749,7 @@ where
     // The local join gathers rows by neighbour id, so put tree neighbours
     // next to each other in memory first. Undone on the rows and the output
     // graph before returning.
-    let start = Instant::now();
-    let new_to_old = leaf_order(&vectors_flat, dim, metric, seed);
-    permute_rows_in_place(&mut vectors_flat, dim, &new_to_old);
-    if verbosity.detailed_verbosity() {
-        println!(" Reordered rows to leaf order in {:.2?}", start.elapsed());
-    }
+    let new_to_old = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
     let vectors_padded = device_rows(&vectors_flat, n, dim, dim_padded, metric);
 
     if verbosity.detailed_verbosity() {
@@ -3052,7 +3048,7 @@ where
             );
         }
 
-        let iter_seed = seed as u32 ^ (iter as u32).wrapping_mul(0x9E3779B9u32);
+        let iter_seed = seed as u32 ^ (iter as u32).wrapping_mul(SEED_MIX_32);
 
         unsafe {
             local_join_shared::launch_unchecked::<T>(

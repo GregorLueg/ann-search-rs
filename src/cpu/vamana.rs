@@ -9,7 +9,7 @@ use std::cell::{RefCell, UnsafeCell};
 use std::cmp::{Ordering, Reverse};
 use std::time::Instant;
 
-use crate::cpu::nndescent::leaf_order;
+use crate::cpu::nndescent::permute_to_leaf_order;
 use crate::prelude::*;
 use crate::utils::dist::{cosine_distance_static, euclidean_distance_static};
 use crate::utils::graph_utils::SearchState;
@@ -537,12 +537,7 @@ where
         // The walks gather rows at random; building on rows in RP-tree leaf
         // order puts graph neighbours near each other in memory. Undone on
         // return, so the index is indistinguishable from an unpermuted build.
-        let start = Instant::now();
-        let new_to_old = leaf_order(&vectors_flat, dim, metric, seed);
-        permute_rows_in_place(&mut vectors_flat, dim, &new_to_old);
-        if verbosity.detailed_verbosity() {
-            println!(" Leaf-order row permutation in {:.2?}", start.elapsed());
-        }
+        let new_to_old = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
 
         let medoid = compute_medoid(&vectors_flat, n, dim, metric);
 
@@ -1400,7 +1395,7 @@ mod tests {
         // from nodes the walk touched beyond the `l_build` nearest.
         let (n, dim, r, l_build) = (500usize, 8usize, 32usize, 16usize);
 
-        let mut state_rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut state_rng = SEED_MIX;
         let mat = Mat::from_fn(n, dim, |_, _| {
             state_rng ^= state_rng << 13;
             state_rng ^= state_rng >> 7;

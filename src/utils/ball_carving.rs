@@ -17,8 +17,11 @@ use rand::SeedableRng;
 use rayon::prelude::*;
 
 use crate::prelude::*;
+use crate::utils::gather_rows_into;
 use crate::utils::gemm::gemm;
+use crate::utils::heap_structs::insert_top_k;
 use crate::utils::k_means_utils::invert_assignments_csr;
+use crate::utils::SEED_MIX;
 
 ////////////
 // Consts //
@@ -262,7 +265,8 @@ fn assign_top_f<T: AnnSearchFloat>(
 ) -> Vec<u32> {
     let dim = ctx.dim;
     let nl = leaders.len();
-    let lead_block = gather_rows(ctx.data, dim, leaders);
+    let mut lead_block = Vec::new();
+    gather_rows_into(ctx.data, dim, leaders, &mut lead_block);
     let lead_norms: Vec<T> = leaders.iter().map(|&l| ctx.norms_sq[l as usize]).collect();
     let lead_mat = MatRef::from_row_major_slice(&lead_block, nl, dim);
     let two = T::one() + T::one();
@@ -274,10 +278,7 @@ fn assign_top_f<T: AnnSearchFloat>(
             || (Vec::<T>::new(), Mat::<T>::new(), vec![(T::zero(), 0u32); f]),
             |(tile, dots, best), (out_chunk, pts)| {
                 let rows = pts.len();
-                tile.clear();
-                for &p in pts {
-                    tile.extend_from_slice(&ctx.data[p as usize * dim..(p as usize + 1) * dim]);
-                }
+                gather_rows_into(ctx.data, dim, pts, tile);
                 if dots.nrows() != nl || dots.ncols() != rows {
                     *dots = Mat::<T>::zeros(nl, rows);
                 }
@@ -294,18 +295,9 @@ fn assign_top_f<T: AnnSearchFloat>(
                 for j in 0..rows {
                     let col = dots.col_as_slice(j);
                     best.fill((T::infinity(), u32::MAX));
+                    // scanned in order, so ties keep the lower leader index
                     for (c, (&d, &ln)) in col.iter().zip(&lead_norms).enumerate() {
-                        let score = ln - two * d;
-                        // strict less-than while scanning in order: ties keep
-                        // the lower leader index
-                        if score < best[f - 1].0 {
-                            let mut pos = f - 1;
-                            while pos > 0 && score < best[pos - 1].0 {
-                                best[pos] = best[pos - 1];
-                                pos -= 1;
-                            }
-                            best[pos] = (score, c as u32);
-                        }
+                        insert_top_k(best, ln - two * d, c as u32);
                     }
                     for (slot, &(_, c)) in out_chunk[j * f..(j + 1) * f].iter_mut().zip(best.iter())
                     {
@@ -314,25 +306,6 @@ fn assign_top_f<T: AnnSearchFloat>(
                 }
             },
         );
-    out
-}
-
-/// Copy the given rows into one contiguous row-major block.
-///
-/// ### Params
-///
-/// * `data` - Row-major vectors
-/// * `dim` - Dimensionality
-/// * `ids` - Rows to copy, in order
-///
-/// ### Returns
-///
-/// `ids.len() * dim` elements
-fn gather_rows<T: Copy>(data: &[T], dim: usize, ids: &[u32]) -> Vec<T> {
-    let mut out = Vec::with_capacity(ids.len() * dim);
-    for &i in ids {
-        out.extend_from_slice(&data[i as usize * dim..(i as usize + 1) * dim]);
-    }
     out
 }
 
@@ -409,10 +382,10 @@ fn random_chunks(mut points: Vec<u32>, c_max: usize, rng: &mut SmallRng) -> Vec<
 ///
 /// The subproblem's seed
 fn subproblem_seed(seed: u64, depth: usize, points: &[u32]) -> u64 {
-    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h = seed ^ (depth as u64).wrapping_mul(MIX) ^ (points.len() as u64).rotate_left(17);
+    let mut h =
+        seed ^ (depth as u64).wrapping_mul(SEED_MIX) ^ (points.len() as u64).rotate_left(17);
     for &p in points.iter().take(8) {
-        h = (h ^ p as u64).wrapping_mul(MIX);
+        h = (h ^ p as u64).wrapping_mul(SEED_MIX);
         h ^= h >> 29;
     }
     h

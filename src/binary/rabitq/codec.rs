@@ -752,11 +752,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::SEED_MIX;
     use faer::Mat;
 
     /// Deterministic pseudo-random floats in `[-0.5, 0.5)`.
     fn rng(seed: u64) -> impl FnMut() -> f32 {
-        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut state = seed.wrapping_mul(SEED_MIX) | 1;
         move || {
             state ^= state << 13;
             state ^= state >> 7;

@@ -21,6 +21,7 @@ use crate::prelude::AnnSearchFloat;
 use crate::utils::k_means_utils::{assign_all_parallel, init_centroids, KMeansInit};
 use crate::utils::verbosity::Verbosity;
 use crate::utils::Dist;
+use crate::utils::SEED_MIX;
 
 ////////////
 // Consts //
@@ -514,7 +515,7 @@ pub(crate) fn needs_revival(usage: &[f64], threshold: f64) -> bool {
 ///
 /// The seeded generator
 pub(crate) fn split_rng(seed: usize) -> StdRng {
-    StdRng::seed_from_u64(seed as u64 ^ 0x9E37_79B9_7F4A_7C15)
+    StdRng::seed_from_u64(seed as u64 ^ SEED_MIX)
 }
 
 /// Derive one epoch's shuffle seed from the run seed.

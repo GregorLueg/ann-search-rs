@@ -844,7 +844,7 @@ mod tests {
         // Orthogonal rotation from a QR of a deterministic pseudo-random matrix
         let mut raw = vec![0.0f64; dim * dim];
         for (i, v) in raw.iter_mut().enumerate() {
-            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut x = (i as u64).wrapping_mul(SEED_MIX);
             x ^= x >> 33;
             x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
             x ^= x >> 33;
@@ -880,6 +880,7 @@ mod tests {
         }
     }
     use super::*;
+    use crate::utils::SEED_MIX;
 
     #[test]
     fn test_encode_bf16_empty() {

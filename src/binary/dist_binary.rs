@@ -989,6 +989,7 @@ mod tests {
     use super::*;
     use crate::binary::rabitq::RaBitQQuantiser;
     use crate::utils::dist::Dist;
+    use crate::utils::SEED_MIX;
     use approx::assert_abs_diff_eq;
     use faer::Mat;
     use faer_traits::ComplexField;
@@ -1470,7 +1471,7 @@ mod tests {
     /// Splitmix64-style deterministic byte stream keyed by `(seed, i)`.
     fn splitmix_byte(seed: u64, i: usize) -> u8 {
         let mut x = (i as u64)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_mul(SEED_MIX)
             .wrapping_add(seed.wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
         x ^= x >> 33;
         x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);

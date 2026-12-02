@@ -240,7 +240,7 @@ where
                 .zip(norms.par_iter())
                 .for_each(|(v, &norm)| {
                     if norm > T::epsilon() {
-                        v.iter_mut().for_each(|x| *x = *x / norm);
+                        v.iter_mut().for_each(|x| *x /= norm);
                     }
                 });
         }
@@ -463,7 +463,7 @@ where
                 .zip(norms.par_iter())
                 .for_each(|(v, &norm)| {
                     if norm > T::epsilon() {
-                        v.iter_mut().for_each(|x| *x = *x / norm);
+                        v.iter_mut().for_each(|x| *x /= norm);
                     }
                 });
         }

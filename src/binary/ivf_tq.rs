@@ -252,7 +252,7 @@ where
                 .zip(norms.par_iter())
                 .for_each(|(v, &norm)| {
                     if norm > T::epsilon() {
-                        v.iter_mut().for_each(|x| *x = *x / norm);
+                        v.iter_mut().for_each(|x| *x /= norm);
                     }
                 });
             assign_all_parallel(
@@ -975,6 +975,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::SEED_MIX;
     use faer::Mat;
     use std::collections::HashSet;
     use tempfile::TempDir;
@@ -983,7 +984,7 @@ mod tests {
     /// vector is unambiguously itself.
     fn test_data(n: usize, dim: usize) -> Mat<f32> {
         Mat::from_fn(n, dim, |i, j| {
-            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            let mut x = (i as u64).wrapping_mul(SEED_MIX)
                 ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
                 ^ 0x1234_5678_9ABC_DEF0;
             x ^= x >> 33;

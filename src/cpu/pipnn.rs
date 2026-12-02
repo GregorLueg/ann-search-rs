@@ -23,15 +23,17 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use thousands::*;
 
-use crate::cpu::nndescent::leaf_order;
+use crate::cpu::nndescent::permute_to_leaf_order;
 use crate::cpu::vamana::compute_medoid;
 use crate::prelude::*;
 use crate::utils::ball_carving::{ball_carve, BallCarvingParams};
+use crate::utils::dist::normalise_vector;
 use crate::utils::gemm::gemm;
 use crate::utils::graph_utils::SearchState;
 use crate::utils::hash_prune::{
     dist_code, pack, residual_hash, sketch, Reservoirs, MAX_HASH_BITS, MAX_L_MAX,
 };
+use crate::utils::heap_structs::insert_top_k;
 use crate::utils::nndescent_utils::{Update, UpdateGrouper};
 use crate::utils::verbosity::{BuildLog, QueryProgress};
 use crate::utils::*;
@@ -55,9 +57,6 @@ const MAX_REPAIR_SWEEPS: usize = 4;
 /// Largest sample count the index can address. The beam's
 /// [`NeighbourQueue`] keeps its expanded flag in bit 31 of the id.
 const MAX_SAMPLES: usize = (1 << 31) - 1;
-
-/// Seed offset between replicas, so each carves an independent partition.
-const REPLICA_SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 
 ////////////
 // Params //
@@ -278,6 +277,9 @@ pub struct PipnnIndex<T> {
     original_ids: Vec<u32>,
 }
 
+/// Per-point kNN rows as `(ids, squared distances)`, nearest first.
+type KnnRows<T> = Vec<(Vec<u32>, Vec<T>)>;
+
 /// Per-stage wall time of one build, printed at `Detailed`.
 #[derive(Default)]
 struct StageTimes {
@@ -316,21 +318,6 @@ impl<T> DimensionValidation for PipnnIndex<T> {
     }
 }
 
-/// Normalise every row in place.
-///
-/// ### Params
-///
-/// * `data` - Row-major vectors
-/// * `dim` - Dimensionality
-fn normalise_rows<T: AnnSearchFloat>(data: &mut [T], dim: usize) {
-    data.par_chunks_mut(dim).for_each(|row| {
-        let norm = T::calculate_l2_norm(row);
-        if norm > T::zero() {
-            row.iter_mut().for_each(|x| *x = *x / norm);
-        }
-    });
-}
-
 /// Squared norm of every row.
 ///
 /// ### Params
@@ -364,7 +351,7 @@ fn prepare<T: AnnSearchFloat>(
     match metric {
         Dist::SquaredEuclidean => Ok(()),
         Dist::Cosine => {
-            normalise_rows(data, dim);
+            data.par_chunks_mut(dim).for_each(normalise_vector);
             Ok(())
         }
         Dist::Manhattan => Err(AnnSearchErrors::DistanceNotSupported(metric)),
@@ -384,41 +371,7 @@ fn check_samples(n: usize) -> Result<(), AnnSearchErrors> {
     if n == 0 {
         return Err(AnnSearchErrors::EmptyInput);
     }
-    if n > MAX_SAMPLES {
-        return Err(AnnSearchErrors::TooManySamples {
-            n,
-            max: MAX_SAMPLES,
-        });
-    }
-    Ok(())
-}
-
-/// Permute rows into RP-tree leaf order, so the graph walks gather from
-/// nearby memory.
-///
-/// ### Params
-///
-/// * `data` - Row-major vectors, permuted in place
-/// * `dim` - Dimensionality
-/// * `seed` - Build seed
-/// * `verbosity` - Prints a timed stage line at `Detailed`
-///
-/// ### Returns
-///
-/// New-to-old id mapping
-fn to_leaf_order<T: AnnSearchFloat>(
-    data: &mut [T],
-    dim: usize,
-    seed: usize,
-    verbosity: Verbosity,
-) -> Vec<u32> {
-    let start = Instant::now();
-    let new_to_old = leaf_order(data, dim, Dist::SquaredEuclidean, seed);
-    permute_rows_in_place(data, dim, &new_to_old);
-    if verbosity.detailed_verbosity() {
-        println!(" Leaf-order row permutation in {:.2?}", start.elapsed());
-    }
-    new_to_old
+    check_n_samples(n, MAX_SAMPLES)
 }
 
 /// Convert an internal squared Euclidean distance to the reported one.
@@ -477,7 +430,7 @@ fn build_reservoirs<T: AnnSearchFloat>(
 
     for rep in 0..params.replicas {
         let start = Instant::now();
-        let rep_seed = seed.wrapping_add((rep as u64).wrapping_mul(REPLICA_SEED_STRIDE));
+        let rep_seed = seed.wrapping_add((rep as u64).wrapping_mul(SEED_MIX));
         let leaves = ball_carve(data, &norms_sq, dim, &carving, rep_seed);
         times.carve += start.elapsed();
 
@@ -596,12 +549,7 @@ fn leaf_edges<T: AnnSearchFloat>(
     let k = k.min(s - 1);
     let two = T::one() + T::one();
 
-    scratch.tile.clear();
-    for &p in leaf {
-        scratch
-            .tile
-            .extend_from_slice(&data[p as usize * dim..(p as usize + 1) * dim]);
-    }
+    gather_rows_into(data, dim, leaf, &mut scratch.tile);
     scratch.norms.clear();
     scratch
         .norms
@@ -630,15 +578,7 @@ fn leaf_edges<T: AnnSearchFloat>(
             if b == a {
                 continue;
             }
-            let dist = na + nb - two * d;
-            if dist < scratch.best[k - 1].0 {
-                let mut pos = k - 1;
-                while pos > 0 && dist < scratch.best[pos - 1].0 {
-                    scratch.best[pos] = scratch.best[pos - 1];
-                    pos -= 1;
-                }
-                scratch.best[pos] = (dist, b as u32);
-            }
+            insert_top_k(&mut scratch.best, na + nb - two * d, b as u32);
         }
 
         let pa = leaf[a];
@@ -776,17 +716,7 @@ fn connect_from_entry<T: AnnSearchFloat + ThreadLocalSearchState>(
         let mut cursor = 0;
         let mut added = 0;
         loop {
-            while let Some(v) = stack.pop() {
-                for &nb in &graph[v as usize * r..(v as usize + 1) * r] {
-                    if nb == u32::MAX {
-                        break;
-                    }
-                    if !reached[nb as usize] {
-                        reached[nb as usize] = true;
-                        stack.push(nb);
-                    }
-                }
-            }
+            flood(graph, r, &mut reached, &mut stack);
             while cursor < n && reached[cursor] {
                 cursor += 1;
             }
@@ -838,6 +768,35 @@ fn connect_from_entry<T: AnnSearchFloat + ThreadLocalSearchState>(
     patched
 }
 
+/// Depth-first flood: mark everything reachable from the stack.
+///
+/// ### Params
+///
+/// * `graph` - Flat graph, `n * r`, `u32::MAX` padded
+/// * `r` - Row stride
+/// * `reached` - Reached flags, updated in place
+/// * `stack` - Reached nodes still to expand, left empty
+///
+/// ### Returns
+///
+/// Number of nodes newly marked
+fn flood(graph: &[u32], r: usize, reached: &mut [bool], stack: &mut Vec<u32>) -> usize {
+    let mut count = 0;
+    while let Some(v) = stack.pop() {
+        for &nb in &graph[v as usize * r..(v as usize + 1) * r] {
+            if nb == u32::MAX {
+                break;
+            }
+            if !reached[nb as usize] {
+                reached[nb as usize] = true;
+                count += 1;
+                stack.push(nb);
+            }
+        }
+    }
+    count
+}
+
 /// Number of nodes reachable from the entry.
 ///
 /// ### Params
@@ -852,22 +811,8 @@ fn connect_from_entry<T: AnnSearchFloat + ThreadLocalSearchState>(
 /// Count of reached nodes, the entry included
 fn reachable_count(graph: &[u32], r: usize, n: usize, entry: usize) -> usize {
     let mut reached = vec![false; n];
-    let mut stack = vec![entry as u32];
     reached[entry] = true;
-    let mut count = 1;
-    while let Some(v) = stack.pop() {
-        for &nb in &graph[v as usize * r..(v as usize + 1) * r] {
-            if nb == u32::MAX {
-                break;
-            }
-            if !reached[nb as usize] {
-                reached[nb as usize] = true;
-                count += 1;
-                stack.push(nb);
-            }
-        }
-    }
-    count
+    1 + flood(graph, r, &mut reached, &mut vec![entry as u32])
 }
 
 /// Exact distances from one node to its reservoir candidates, sorted.
@@ -956,8 +901,7 @@ fn final_graph<T: AnnSearchFloat>(
             |(pool, cands, selected), (p, row)| {
                 pool.clear();
                 pool.extend_from_slice(res.candidates(p));
-                let mut rng =
-                    SmallRng::seed_from_u64(seed ^ (p as u64).wrapping_mul(REPLICA_SEED_STRIDE));
+                let mut rng = SmallRng::seed_from_u64(seed ^ (p as u64).wrapping_mul(SEED_MIX));
                 pool.extend((0..params.random_links).map(|_| rng.random_range(0..n as u32)));
                 pool.sort_unstable();
                 pool.dedup();
@@ -1059,7 +1003,13 @@ where
         let (mut vectors_flat, n, dim) = data.into_row_major();
         check_samples(n)?;
         prepare(&mut vectors_flat, dim, metric)?;
-        let original_ids = to_leaf_order(&mut vectors_flat, dim, seed, verbosity);
+        let original_ids = permute_to_leaf_order(
+            &mut vectors_flat,
+            dim,
+            Dist::SquaredEuclidean,
+            seed,
+            verbosity,
+        );
 
         let mut times = StageTimes::default();
         let res = build_reservoirs(&vectors_flat, n, dim, params, seed as u64, &mut times);
@@ -1169,7 +1119,7 @@ where
         let normalised;
         let q = if self.metric == Dist::Cosine {
             let mut v = query.to_vec();
-            normalise_rows(&mut v, self.dim);
+            normalise_vector(&mut v);
             normalised = v;
             &normalised[..]
         } else {
@@ -1263,7 +1213,7 @@ where
 
         // Both arms work on rows in leaf order; `new_to_old` maps the output
         // back below.
-        let (rows, new_to_old): (Vec<(Vec<u32>, Vec<T>)>, Vec<u32>) = match refine {
+        let (rows, new_to_old): (KnnRows<T>, Vec<u32>) = match refine {
             PipnnKnnRefine::Beam(ef) => {
                 let log = BuildLog::new("PiPNN kNN (beam)", verbosity);
                 let start = Instant::now();
@@ -1301,7 +1251,13 @@ where
             }
             PipnnKnnRefine::Reservoir(hops) => {
                 let log = BuildLog::new("PiPNN kNN (reservoir)", verbosity);
-                let new_to_old = to_leaf_order(&mut vectors_flat, dim, seed, verbosity);
+                let new_to_old = permute_to_leaf_order(
+                    &mut vectors_flat,
+                    dim,
+                    Dist::SquaredEuclidean,
+                    seed,
+                    verbosity,
+                );
                 let mut times = StageTimes::default();
                 let res = build_reservoirs(&vectors_flat, n, dim, params, seed as u64, &mut times);
                 let start = Instant::now();
@@ -1378,7 +1334,7 @@ fn reservoir_knn<T: AnnSearchFloat>(
     res: &Reservoirs,
     k: usize,
     hops: usize,
-) -> Vec<(Vec<u32>, Vec<T>)> {
+) -> KnnRows<T> {
     let n = res.lens.len();
     let l = res.l_max;
     (0..n)

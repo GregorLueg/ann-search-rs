@@ -1,5 +1,6 @@
 //! Contains helpers for parallelism and threading
 
+use crate::utils::SEED_MIX;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Cache-line-padded striped spin-lock array for concurrent graph mutations
@@ -31,9 +32,6 @@ struct PaddedLock {
 }
 
 impl StripedLocks {
-    /// Fibonacci hashing constant (golden ratio scaled to 64 bits)
-    const FIB: u64 = 0x9E3779B97F4A7C15;
-
     /// Create a new striped lock array sized for the expected concurrency
     ///
     /// The stripe count is `threads * connectivity * 4`, rounded up to the
@@ -76,7 +74,7 @@ impl StripedLocks {
     /// Index into the stripe array
     #[inline]
     fn stripe_for(&self, slot: usize) -> usize {
-        ((slot as u64).wrapping_mul(Self::FIB) >> self.shift) as usize
+        ((slot as u64).wrapping_mul(SEED_MIX) >> self.shift) as usize
     }
 
     /// Acquire the stripe lock for a given node

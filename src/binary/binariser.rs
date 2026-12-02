@@ -2,6 +2,7 @@
 //! ITQ-PCA hashing and sign-based binarisation.
 
 use crate::utils::gemm::gemm;
+use crate::utils::SEED_MIX_32;
 use faer::{Accum, Col, ColRef, Mat, MatRef, Par, Side};
 use num_traits::{Float, FromPrimitive};
 use rand::rngs::StdRng;
@@ -449,7 +450,7 @@ fn itq_rotate_projections<T>(
     let itq_rows: Vec<usize> = if n_itq == n_rows {
         (0..n_rows).collect()
     } else {
-        let mut rng = StdRng::seed_from_u64(seed as u64 ^ 0x9E37_79B9);
+        let mut rng = StdRng::seed_from_u64(seed as u64 ^ SEED_MIX_32 as u64);
         let mut idx: Vec<usize> = (0..n_rows).collect();
         idx.shuffle(&mut rng);
         idx.truncate(n_itq);
@@ -1100,6 +1101,7 @@ where
 mod tests {
     use super::*;
     use crate::binary::dist_binary::hamming_distance;
+    use crate::utils::SEED_MIX;
     use faer::Mat;
 
     #[test]
@@ -1198,7 +1200,7 @@ mod tests {
         for i in 0..n_samples {
             for j in 0..dim {
                 let mut x = (i as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_mul(SEED_MIX)
                     .wrapping_add((j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
                 x ^= x >> 33;
                 x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -1294,7 +1296,7 @@ mod tests {
                 let mut v = 0.0;
                 for c in 0..intrinsic {
                     let mut x = (i as u64)
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_mul(SEED_MIX)
                         .wrapping_add((c as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
                     x ^= x >> 33;
                     x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -1355,7 +1357,7 @@ mod tests {
         for i in 0..n_samples {
             for j in 0..dim {
                 let mut x = (i as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_mul(SEED_MIX)
                     .wrapping_add((j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
                 x ^= x >> 33;
                 x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -1726,7 +1728,7 @@ mod tests {
         for i in 0..n {
             for j in 0..dim {
                 let mut x = (i as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_mul(SEED_MIX)
                     .wrapping_add((j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
                 x ^= x >> 33;
                 x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -1800,7 +1802,7 @@ mod tests {
         for i in 0..n {
             for j in 0..dim {
                 let mut x = (i as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_mul(SEED_MIX)
                     .wrapping_add((j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
                 x ^= x >> 33;
                 x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -1847,7 +1849,7 @@ mod tests {
         for i in 0..n {
             for j in 0..dim {
                 let mut x = (i as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_mul(SEED_MIX)
                     .wrapping_add((j as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
                 x ^= x >> 33;
                 x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -1975,7 +1977,7 @@ mod tests {
 
         let mut data = vec![0.0f32; n * dim];
         for (i, v) in data.iter_mut().enumerate() {
-            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut x = (i as u64).wrapping_mul(SEED_MIX);
             x ^= x >> 33;
             x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
             x ^= x >> 33;
