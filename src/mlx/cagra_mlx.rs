@@ -23,7 +23,7 @@ use rand::{rngs::SmallRng, Rng, SeedableRng};
 
 use crate::mlx::ffi::*;
 use crate::prelude::*;
-use crate::utils::rp_forest::ForestRouter;
+use crate::utils::rp_forest::{flatten_router, FlatRouter, ForestRouter};
 use crate::utils::DimensionValidation;
 
 ////////////
@@ -45,6 +45,16 @@ const HASH_SIZE: usize = 1024;
 
 /// Smallest hash table the plan will shrink to before giving up
 const MIN_HASH_SIZE: usize = 128;
+
+/// Visited table size on mid-width rows ([`LPN_MID`]), which want the larger
+/// footprint anyway (see [`MID_MIN_TG_BYTES`]); fewer resets come with it.
+const MID_HASH_SIZE: usize = 2048;
+
+/// Threadgroup bytes reserved per query on mid-width rows. The search is
+/// gather-bound, and on those rows fewer resident SIMD groups per core ran
+/// faster at the same number of distances; on narrow and wide rows more
+/// groups won, so they get no reserve.
+const MID_MIN_TG_BYTES: usize = 11 * 1024;
 
 /// Beam entries expanded per iteration
 const EXPAND_PER_ITER: usize = 3;
@@ -77,9 +87,6 @@ const LPN_WIDE: usize = 8;
 /// the `constant` address space, which the kernel's `device` pointer casts
 /// reject at compile time. Inputs the kernel casts are padded to this.
 const MLX_DEVICE_MIN_ELEMS: usize = 8;
-
-/// Marks an empty graph slot, beam slot or output slot.
-const SENTINEL: u32 = 0x7FFF_FFFF;
 
 /// Metal body of the beam search. Template args: `DIM4` (padded dim / 4),
 /// `DEG` (graph degree), `BW` (beam width), `HASH` (table size, power of 2),
@@ -121,6 +128,10 @@ const BEAM_SOURCE: &str = r#"
     threadgroup atomic_uint vis[HASH];
     constexpr int CAND = TOTAL > 32 ? TOTAL : 32;
     threadgroup uint cand[CAND];
+    // Occupancy reserve, never read for its contents: it only lowers how many
+    // SIMD groups share a core. Touched so the compiler keeps the allocation.
+    threadgroup uint occ[OCC];
+    if (OCC > 1) occ[lane % OCC] = lane;
 
     const device float4* q4 = (const device float4*)queries + (ulong)(qbase[0] + qi) * DIM4;
     const device float4* v4 = (const device float4*)vectors;
@@ -364,6 +375,7 @@ const BEAM_SOURCE: &str = r#"
         if (slot < (uint)K_OUT && slot < (uint)BW) { oi[slot] = bi[b]; od[slot] = bd[b]; }
     }
     for (uint s = (uint)BW + lane; s < (uint)K_OUT; s += 32) { oi[s] = SENT; od[s] = INFINITY; }
+    if (OCC > 1 && lane == 0 && occ[0] == SENT) od[0] = INFINITY;
 "#;
 
 ////////////
@@ -567,49 +579,7 @@ fn upload_u32(data: &[u32]) -> Array {
     Array::from_u32(&v, &[v.len() as i32])
 }
 
-/// Self-query entry points, the scheme `NNDescentGpu::self_query_gpu` uses:
-/// the node itself, then `n_entry - 1` strided picks from its row of
-/// `rows`, topped up with LCG-random nodes.
-///
-/// ### Params
-///
-/// * `rows` - Flat `n * row_len` neighbour ids, `0x7FFFFFFF` in empty slots
-///   (the wgpu path passes the NN-Descent kNN graph)
-/// * `row_len` - Ids per row
-/// * `n` - Number of nodes
-/// * `n_entry` - Entry points per node, at least 1
-/// * `seed` - Seed for the top-up
-///
-/// ### Returns
-///
-/// Flat `[n * n_entry]` node ids
-pub fn self_entry_points(
-    rows: &[u32],
-    row_len: usize,
-    n: usize,
-    n_entry: usize,
-    seed: usize,
-) -> Vec<u32> {
-    let mut out = Vec::with_capacity(n * n_entry);
-    for i in 0..n {
-        let valid: Vec<u32> = rows[i * row_len..(i + 1) * row_len]
-            .iter()
-            .copied()
-            .filter(|&p| p != SENTINEL)
-            .collect();
-        let remaining = n_entry - 1;
-        let stride = (valid.len() / remaining.max(1)).max(1);
-        let start = out.len();
-        out.push(i as u32);
-        out.extend((0..remaining).filter_map(|j| valid.get(j * stride).copied()));
-        let mut rng_val = (i as u32) ^ (seed as u32);
-        while out.len() - start < n_entry {
-            rng_val = rng_val.wrapping_mul(1664525).wrapping_add(1013904223);
-            out.push(rng_val % n as u32);
-        }
-    }
-    out
-}
+pub use crate::utils::rp_forest::self_entry_points;
 
 ////////////////////
 // CagraSearchMlx //
@@ -811,31 +781,14 @@ impl CagraSearchMlx {
         &mut self,
         router: &ForestRouter<f32>,
     ) -> Result<(), AnnSearchErrors> {
-        let (vecs, medians, leaves, depth) = router.parts();
-        let n_trees = vecs.len();
-        let n_part = 1usize << depth;
-        let mut proj = vec![0.0f32; n_trees * depth * self.dim_padded];
-        let mut med = vec![0.0f32; n_trees * (n_part - 1)];
-        let mut offsets = Vec::with_capacity(n_trees * (n_part + 1));
-        let mut ids = Vec::new();
-        for t in 0..n_trees {
-            for l in 0..depth {
-                let row = (t * depth + l) * self.dim_padded;
-                proj[row..row + self.dim].copy_from_slice(&vecs[t][l]);
-                let m = t * (n_part - 1) + (1 << l) - 1;
-                med[m..m + medians[t][l].len()].copy_from_slice(&medians[t][l]);
-            }
-            for p in 0..n_part {
-                offsets.push(ids.len() as u32);
-                if let Some(leaf) = leaves[t].get(p) {
-                    ids.extend_from_slice(leaf);
-                }
-            }
-            offsets.push(ids.len() as u32);
-        }
-        if ids.is_empty() {
-            ids.push(SENTINEL);
-        }
+        let FlatRouter {
+            proj,
+            med,
+            offsets,
+            ids,
+            n_trees,
+            depth,
+        } = flatten_router(router, self.dim_padded);
         let r = RouterMlx {
             proj: upload_rows(&proj, n_trees * depth, self.dim_padded, self.dim_padded),
             med: Array::from_f32(&med, &[med.len() as i32]),
@@ -1047,13 +1000,25 @@ impl CagraSearchMlx {
             return Ok((vec![Vec::new(); n_queries], vec![Vec::new(); n_queries]));
         }
         let expand = expand.max(1);
+        let lpn = lanes_per_neighbour(self.dim_padded);
+        let total_slots = (expand * self.degree).max(32);
+        let hash_pref = if lpn == LPN_MID {
+            hash_pref.max(MID_HASH_SIZE)
+        } else {
+            hash_pref
+        };
         let hash_size = plan_beam_search_threadgroup(
             self.dim_padded,
-            (expand * self.degree).max(32),
+            total_slots,
             hash_pref.max((2 * (width + expand * self.degree)).next_power_of_two()),
             MLX_MAX_THREADGROUP_BYTES,
         )?;
-        let lpn = lanes_per_neighbour(self.dim_padded);
+        let occ_words = if lpn == LPN_MID {
+            let used = (self.dim_padded + total_slots + hash_size) * size_of::<u32>();
+            MID_MIN_TG_BYTES.saturating_sub(used) / size_of::<u32>()
+        } else {
+            0
+        };
         let template = [
             ("DIM4", (self.dim_padded / 4) as i32),
             ("DEG", self.degree as i32),
@@ -1070,6 +1035,7 @@ impl CagraSearchMlx {
             ("R_DEPTH", router.map_or(0, |r| r.depth) as i32),
             ("KEEP", keep as i32),
             ("ENTRIES_ONLY", entries_only as i32),
+            ("OCC", occ_words.max(1) as i32),
         ];
         let dummy_f = upload_rows(&[], 0, 4, 4);
         let dummy_u = upload_u32(&[]);
@@ -1233,7 +1199,7 @@ mod tests {
                     .take(k)
                     .map(|j| j as u32)
                     .collect();
-                r.resize(k, SENTINEL);
+                r.resize(k, 0x7FFF_FFFF);
                 r
             })
             .collect()

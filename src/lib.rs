@@ -91,13 +91,15 @@ use crate::binary::{
     ivf_tq::*, qg::*, rabitq::rotator::RotatorKind,
 };
 #[cfg(feature = "gpu")]
-use crate::gpu::{exhaustive_gpu::*, ivf_gpu::*};
+use crate::gpu::{exhaustive_gpu::*, ivf_gpu::*, pipnn_gpu::PipnnIndexGpu};
 #[cfg(mlx_available)]
 use crate::mlx::ivf_mlx::*;
 #[cfg(mlx_available)]
 use crate::mlx::nndescent_index_mlx::NNDescentIndexMlx;
 #[cfg(mlx_available)]
 use crate::mlx::nndescent_mlx::KnnGraphMlx;
+#[cfg(mlx_available)]
+use crate::mlx::pipnn_mlx::PipnnIndexMlx;
 #[cfg(mlx_available)]
 use crate::mlx::{cagra_mlx::*, exhaustive_mlx::*};
 #[cfg(feature = "quantised")]
@@ -3960,6 +3962,104 @@ pub fn query_nndescent_index_mlx_self(
     Ok((indices, return_dist.then_some(distances)))
 }
 
+///////////////
+// PiPNN MLX //
+///////////////
+
+#[cfg(mlx_available)]
+/// Build a PiPNN index on the CPU and search it on MLX (experimental, Apple
+/// Silicon, f32 only)
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. See [`AnnMatrix`].
+/// * `params` - PiPNN build parameters; `None` for the defaults
+/// * `dist_metric` - "euclidean" or "cosine". "manhattan" is not supported.
+/// * `seed` - Random seed
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The initialised [`PipnnIndexMlx`]
+pub fn build_pipnn_index_mlx(
+    mat: impl AnnMatrix<f32>,
+    params: Option<PipnnParams>,
+    dist_metric: &str,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<PipnnIndexMlx, AnnSearchErrors> {
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    let index = PipnnIndexMlx::build(
+        mat.into_row_major(),
+        metric,
+        &params.unwrap_or_default(),
+        seed,
+        verbosity,
+    )?;
+    crate::mlx::clear_cache()?;
+    Ok(index)
+}
+
+#[cfg(mlx_available)]
+/// Query a PiPNN MLX index.
+///
+/// ### Params
+///
+/// * `query_mat` - Queries as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built index
+/// * `k` - Number of neighbours
+/// * `query_params` - Optional beam search parameters
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_pipnn_index_mlx(
+    query_mat: impl AnnMatrix<f32>,
+    index: &PipnnIndexMlx,
+    k: usize,
+    query_params: Option<CagraMlxSearchParams>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<f32> {
+    let (queries_flat, n_queries, _) = query_mat.into_row_major();
+    let progress = QueryProgress::new("PiPNN-MLX index", n_queries, false, verbosity);
+    let (indices, distances) = index.query_batch(&queries_flat, n_queries, k, query_params)?;
+    progress.finish();
+    Ok((indices, return_dist.then_some(distances)))
+}
+
+#[cfg(mlx_available)]
+/// Self-query a PiPNN MLX index (full kNN graph via beam search).
+///
+/// ### Params
+///
+/// * `index` - Reference to the built index
+/// * `k` - Number of neighbours, self included
+/// * `query_params` - Optional beam search parameters
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_pipnn_index_mlx_self(
+    index: &PipnnIndexMlx,
+    k: usize,
+    query_params: Option<CagraMlxSearchParams>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<f32> {
+    let progress = QueryProgress::new("PiPNN-MLX index", index.n, true, verbosity);
+    let (indices, distances) = index.self_query(k, query_params, 42)?;
+    progress.finish();
+    Ok((indices, return_dist.then_some(distances)))
+}
+
 //////////////
 // IVF GPU //
 //////////////
@@ -4178,6 +4278,109 @@ where
     } else {
         Ok((indices, None))
     }
+}
+
+#[cfg(feature = "gpu")]
+/// Build a PiPNN index on the CPU and search it on the GPU
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. See [`AnnMatrix`].
+/// * `params` - PiPNN build parameters; `None` for the defaults
+/// * `dist_metric` - "euclidean" or "cosine". "manhattan" is not supported.
+/// * `seed` - Random seed
+/// * `verbosity` - See [`Verbosity`]
+/// * `device` - The GPU device to use
+///
+/// ### Returns
+///
+/// The initialised [`PipnnIndexGpu`]
+pub fn build_pipnn_index_gpu<T>(
+    mat: impl AnnMatrix<T>,
+    params: Option<PipnnParams>,
+    dist_metric: &str,
+    seed: usize,
+    verbosity: Verbosity,
+    device: Device,
+) -> Result<PipnnIndexGpu<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + CubeclFloat + ThreadLocalSearchState,
+{
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    PipnnIndexGpu::build(
+        mat.into_row_major(),
+        metric,
+        &params.unwrap_or_default(),
+        seed,
+        device,
+        verbosity,
+    )
+}
+
+#[cfg(feature = "gpu")]
+/// Query a PiPNN GPU index.
+///
+/// ### Params
+///
+/// * `query_mat` - Queries as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built index
+/// * `k` - Number of neighbours
+/// * `query_params` - Optional GPU beam search parameters
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_pipnn_index_gpu<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &PipnnIndexGpu<T>,
+    k: usize,
+    query_params: Option<CagraGpuSearchParams>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + CubeclFloat + ThreadLocalSearchState,
+{
+    let (queries_flat, n_queries, _) = query_mat.into_row_major();
+    let progress = QueryProgress::new("PiPNN-GPU index", n_queries, false, verbosity);
+    let (indices, distances) = index.query_batch(&queries_flat, n_queries, k, query_params, 42)?;
+    progress.finish();
+    Ok((indices, return_dist.then_some(distances)))
+}
+
+#[cfg(feature = "gpu")]
+/// Self-query a PiPNN GPU index (full kNN graph via beam search).
+///
+/// ### Params
+///
+/// * `index` - Reference to the built index
+/// * `k` - Number of neighbours, self included
+/// * `query_params` - Optional GPU beam search parameters
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_pipnn_index_gpu_self<T>(
+    index: &PipnnIndexGpu<T>,
+    k: usize,
+    query_params: Option<CagraGpuSearchParams>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + CubeclFloat + ThreadLocalSearchState,
+{
+    let progress = QueryProgress::new("PiPNN-GPU index", index.n, true, verbosity);
+    let (indices, distances) = index.self_query(k, query_params, 42)?;
+    progress.finish();
+    Ok((indices, return_dist.then_some(distances)))
 }
 
 #[cfg(feature = "gpu")]

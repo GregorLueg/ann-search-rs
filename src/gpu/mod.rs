@@ -14,6 +14,7 @@ pub mod forest_gpu;
 pub mod ivf_gpu;
 pub mod k_means_gpu;
 pub mod nndescent_gpu;
+pub mod pipnn_gpu;
 pub mod topk_gpu;
 
 use cubecl_utils_rs::prelude::*;

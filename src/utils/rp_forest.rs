@@ -541,6 +541,258 @@ impl<T: AnnSearchFloat> ForestRouter<T> {
     }
 }
 
+/// Query router of [`N_ROUTER_TREES`] random-projection trees built on the
+/// host in one GEMM, for indices whose build grows no forest of its own.
+///
+/// ### Params
+///
+/// * `data` - Row-major vectors, `n * dim`, as the search will see them
+/// * `n` - Number of vectors
+/// * `dim` - Dimensionality
+/// * `target_leaf` - Leaf size the depth aims for
+/// * `seed` - Seed for the projections
+///
+/// ### Returns
+///
+/// The router
+pub(crate) fn host_forest_router<T: AnnSearchFloat>(
+    data: &[T],
+    n: usize,
+    dim: usize,
+    target_leaf: usize,
+    seed: usize,
+) -> ForestRouter<T> {
+    let depth = if n <= target_leaf {
+        0
+    } else {
+        (n as f64 / target_leaf as f64).log2().ceil() as usize
+    };
+    let (proj, vecs) = forest_projections::<T>(N_ROUTER_TREES, depth, dim, dim, seed);
+    let levels = N_ROUTER_TREES * depth;
+    let mut dots = vec![T::zero(); levels * n];
+    if levels > 0 {
+        // `[n, levels]` column-major is `[levels, n]` row-major: each level's
+        // projections land contiguous, the layout `partition_trees` reads.
+        let dst = faer::MatMut::from_column_major_slice_mut(&mut dots, n, levels);
+        crate::utils::gemm::gemm(
+            dst,
+            faer::Accum::Replace,
+            faer::MatRef::from_row_major_slice(data, n, dim),
+            faer::MatRef::from_row_major_slice(&proj, levels, dim).transpose(),
+            T::one(),
+            faer::Par::rayon(0),
+        );
+    }
+    let mut router = ForestRouter::empty(depth, dim);
+    partition_trees(&dots, vecs, 0, n, depth, &mut router);
+    router
+}
+
+/// A [`ForestRouter`] flattened for a device descent.
+pub(crate) struct FlatRouter<T> {
+    /// `[n_trees * depth, dim_padded]` projection rows, zero padded
+    pub proj: Vec<T>,
+    /// Medians per tree, `[n_trees * (2^depth - 1)]`, level `l` partition `p`
+    /// at `2^l - 1 + p`
+    pub med: Vec<T>,
+    /// Leaf offsets per tree, `[n_trees * (2^depth + 1)]`, into `ids`
+    pub offsets: Vec<u32>,
+    /// Leaf members, never empty (one `0x7FFFFFFF` when there are none)
+    pub ids: Vec<u32>,
+    /// Trees
+    pub n_trees: usize,
+    /// Levels per tree
+    pub depth: usize,
+}
+
+/// Flatten a router for a device descent.
+///
+/// ### Params
+///
+/// * `router` - The router
+/// * `dim_padded` - Row stride of the projections on the device
+///
+/// ### Returns
+///
+/// The flat router
+pub(crate) fn flatten_router<T: AnnSearchFloat>(
+    router: &ForestRouter<T>,
+    dim_padded: usize,
+) -> FlatRouter<T> {
+    let (vecs, medians, leaves, depth) = router.parts();
+    let n_trees = vecs.len();
+    let n_part = 1usize << depth;
+    let dim = router.dim;
+    let mut proj = vec![T::zero(); n_trees * depth * dim_padded];
+    let mut med = vec![T::zero(); n_trees * (n_part - 1)];
+    let mut offsets = Vec::with_capacity(n_trees * (n_part + 1));
+    let mut ids = Vec::new();
+    for t in 0..n_trees {
+        for l in 0..depth {
+            let row = (t * depth + l) * dim_padded;
+            proj[row..row + dim].copy_from_slice(&vecs[t][l]);
+            let m = t * (n_part - 1) + (1 << l) - 1;
+            med[m..m + medians[t][l].len()].copy_from_slice(&medians[t][l]);
+        }
+        for p in 0..n_part {
+            offsets.push(ids.len() as u32);
+            if let Some(leaf) = leaves[t].get(p) {
+                ids.extend_from_slice(leaf);
+            }
+        }
+        offsets.push(ids.len() as u32);
+    }
+    if ids.is_empty() {
+        ids.push(0x7FFF_FFFF);
+    }
+    FlatRouter {
+        proj,
+        med,
+        offsets,
+        ids,
+        n_trees,
+        depth,
+    }
+}
+
+/// Beam-search entry points for a batch of queries: the medoid, then the
+/// `n_entry - 1` closest of the router's candidates.
+///
+/// ### Params
+///
+/// * `router` - Forest router, built on unit rows under Cosine
+/// * `vectors_flat` - Row-major vectors the router indexes
+/// * `norms` - Row norms under Cosine; `None` when the rows are unit length
+///   or the metric is Euclidean
+/// * `dim` - Dimensionality
+/// * `metric` - Euclidean or Cosine
+/// * `medoid` - Always the first entry
+/// * `queries_flat` - Row-major queries
+/// * `n_queries` - Number of queries
+/// * `n_entry` - Entry points per query
+///
+/// ### Returns
+///
+/// Flat `[n_queries * n_entry]` node ids
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn router_entry_points<T: AnnSearchFloat>(
+    router: &ForestRouter<T>,
+    vectors_flat: &[T],
+    norms: Option<&[T]>,
+    dim: usize,
+    metric: Dist,
+    medoid: u32,
+    queries_flat: &[T],
+    n_queries: usize,
+    n_entry: usize,
+) -> Vec<u32> {
+    let use_cosine = metric == Dist::Cosine;
+    (0..n_queries)
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let query = &queries_flat[i * dim..(i + 1) * dim];
+            let q_norm = if use_cosine {
+                T::calculate_l2_norm(query)
+            } else {
+                T::one()
+            };
+            // The forest was built on the unit-normalised rows, so a cosine
+            // query is routed on the sphere too.
+            let routed = if use_cosine {
+                let mut unit = query.to_vec();
+                crate::utils::dist::normalise_vector(&mut unit);
+                std::borrow::Cow::Owned(unit)
+            } else {
+                std::borrow::Cow::Borrowed(query)
+            };
+
+            // Score each candidate once, then select. The router returns
+            // whole leaves, hundreds of rows, and a sort comparator that
+            // recomputes both distances pays ~2 log n full-length distances
+            // per candidate, which dominates the query at high dim.
+            let mut scored: Vec<(T, usize)> = router
+                .find_entry_points(&routed, n_entry * 4)
+                .into_iter()
+                .filter(|&c| c != medoid as usize)
+                .map(|c| {
+                    let row = &vectors_flat[c * dim..(c + 1) * dim];
+                    let d = match metric {
+                        Dist::SquaredEuclidean => T::euclidean_simd(query, row),
+                        Dist::Cosine => {
+                            let c_norm = norms.map_or(T::one(), |nm| nm[c]);
+                            crate::utils::dist::cosine_from_dot(
+                                T::dot_simd(query, row),
+                                q_norm * c_norm,
+                            )
+                        }
+                        Dist::Manhattan => unreachable!(),
+                    };
+                    (d, c)
+                })
+                .collect();
+            let by_dist = |a: &(T, usize), b: &(T, usize)| {
+                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+            };
+            let take = (n_entry - 1).min(scored.len());
+            if take < scored.len() {
+                scored.select_nth_unstable_by(take, by_dist);
+                scored.truncate(take);
+            }
+            scored.sort_unstable_by(by_dist);
+
+            let mut final_entries = Vec::with_capacity(n_entry);
+            final_entries.push(medoid);
+            final_entries.extend(scored.into_iter().map(|(_, idx)| idx as u32));
+            final_entries.resize(n_entry, 0);
+            final_entries.into_iter()
+        })
+        .collect()
+}
+
+/// Self-query entry points, the scheme `NNDescentGpu::self_query_gpu` uses:
+/// the node itself, then `n_entry - 1` strided picks from its row of
+/// `rows`, topped up with LCG-random nodes.
+///
+/// ### Params
+///
+/// * `rows` - Flat `n * row_len` neighbour ids, `0x7FFFFFFF` in empty slots
+///   (the wgpu path passes the NN-Descent kNN graph)
+/// * `row_len` - Ids per row
+/// * `n` - Number of nodes
+/// * `n_entry` - Entry points per node, at least 1
+/// * `seed` - Seed for the top-up
+///
+/// ### Returns
+///
+/// Flat `[n * n_entry]` node ids
+pub fn self_entry_points(
+    rows: &[u32],
+    row_len: usize,
+    n: usize,
+    n_entry: usize,
+    seed: usize,
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(n * n_entry);
+    for i in 0..n {
+        let valid: Vec<u32> = rows[i * row_len..(i + 1) * row_len]
+            .iter()
+            .copied()
+            .filter(|&p| p != 0x7FFF_FFFF)
+            .collect();
+        let remaining = n_entry - 1;
+        let stride = (valid.len() / remaining.max(1)).max(1);
+        let start = out.len();
+        out.push(i as u32);
+        out.extend((0..remaining).filter_map(|j| valid.get(j * stride).copied()));
+        let mut rng_val = (i as u32) ^ (seed as u32);
+        while out.len() - start < n_entry {
+            rng_val = rng_val.wrapping_mul(1664525).wrapping_add(1013904223);
+            out.push(rng_val % n as u32);
+        }
+    }
+    out
+}
+
 ///////////
 // Tests //
 ///////////

@@ -159,6 +159,16 @@ path = "benches/bench_mlx_ivf.rs"
 required-features = ["gpu", "mlx", "synthetic"]
 
 [[example]]
+name = "make_synth_annb"
+path = "benches/make_synth_annb.rs"
+required-features = ["mlx", "synthetic"]
+
+[[example]]
+name = "bench_cagra_diag"
+path = "benches/bench_cagra_diag.rs"
+required-features = ["gpu", "mlx"]
+
+[[example]]
 name = "bench_mlx_cagra"
 path = "benches/bench_mlx_cagra.rs"
 required-features = ["gpu", "mlx", "synthetic"]
@@ -271,6 +281,10 @@ path = "benches/profile_hnsw.rs"
 [[example]]
 name = "profile_kmeans"
 path = "benches/profile_kmeans.rs"
+
+[[example]]
+name = "profile_pipnn"
+path = "benches/profile_pipnn.rs"
 
 [[example]]
 name = "profile_vamana"
