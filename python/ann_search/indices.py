@@ -377,10 +377,11 @@ class NNDescentIndex(ExtractKnnMixin, BaseAnnIndex):
         n_trees: Random projection trees used to seed the initial graph.
             ``None`` defaults to ``min(5 + round(sqrt(n) / 20), 64)``, scanpy's
             setting.
-        ef_search: Beam width at query time. ``None`` defaults to
-            ``clamp(2 * k, 50, 200)``, and any value is raised to ``k``.
-            Search-time: override it per call as
-            ``index.kneighbors(ef_search=200)``. Irrelevant to `extract_knn`,
+        epsilon: Search bound relaxation at query time, the recall knob. The
+            walk stops once no candidate is within the current kth distance
+            relaxed by ``epsilon``; ``0.0`` is greedy. ``None`` defaults to
+            ``0.2``. Search-time: override it per call as
+            ``index.kneighbors(epsilon=0.3)``. Irrelevant to `extract_knn`,
             which does not search.
         seed: Fixes the seed graph and the sampling.
         verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Prints to the
@@ -389,7 +390,7 @@ class NNDescentIndex(ExtractKnnMixin, BaseAnnIndex):
     """
 
     _HANDLE = _core.NnDescent
-    _SEARCH_KNOBS: ClassVar[tuple[str, ...]] = ("ef_search",)
+    _SEARCH_KNOBS: ClassVar[tuple[str, ...]] = ("epsilon",)
 
     @beartype
     def __init__(
@@ -401,7 +402,7 @@ class NNDescentIndex(ExtractKnnMixin, BaseAnnIndex):
         max_iter: int | None = None,
         max_candidates: int | None = None,
         n_trees: int | None = None,
-        ef_search: int | None = None,
+        epsilon: float | None = None,
         seed: int = 42,
         verbose: int = 0,
     ) -> None:
@@ -412,7 +413,7 @@ class NNDescentIndex(ExtractKnnMixin, BaseAnnIndex):
         self.max_iter = max_iter
         self.max_candidates = max_candidates
         self.n_trees = n_trees
-        self.ef_search = ef_search
+        self.epsilon = epsilon
         self.seed = seed
         self.verbose = verbose
 

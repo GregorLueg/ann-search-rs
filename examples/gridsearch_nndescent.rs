@@ -99,13 +99,13 @@ fn main() {
     let build_params = [
         (Some(4), 0.0, vec![None]),
         (Some(8), 0.0, vec![None]),
-        (None, 0.0, vec![Some(75), Some(100), None]),
+        (None, 0.0, vec![Some(0.1), Some(0.3), None]),
         (None, 0.25, vec![None]),
         (None, 0.5, vec![None]),
         (None, 1.0, vec![None]),
     ];
 
-    for (n_trees, diversify_prob, ef_search_values) in build_params {
+    for (n_trees, diversify_prob, epsilon_values) in build_params {
         let n_trees_str = n_trees
             .map(|i| i.to_string())
             .unwrap_or_else(|| ":auto".to_string());
@@ -136,18 +136,18 @@ fn main() {
         let index_size_mb = nndescent_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
 
         // Query benchmarks
-        for ef_search in &ef_search_values {
-            let ef_search_str = ef_search
+        for epsilon in &epsilon_values {
+            let epsilon_str = epsilon
                 .map(|i| i.to_string())
                 .unwrap_or_else(|| ":auto".to_string());
 
-            println!("Querying NNDescent index (ef_search={})...", ef_search_str);
+            println!("Querying NNDescent index (epsilon={})...", epsilon_str);
             let start = Instant::now();
             let (approx_neighbors, approx_distances) = query_nndescent_index(
                 query_data.as_ref(),
                 &nndescent_idx,
                 cli.k,
-                *ef_search,
+                *epsilon,
                 true,
                 Verbosity::Quiet,
             )
@@ -168,8 +168,8 @@ fn main() {
 
             results.push(BenchmarkResultSize {
                 method: format!(
-                    "NNDescent-k{}-nt{}-s{}-dp{} (query)",
-                    knn_k_str, n_trees_str, ef_search_str, diversify_prob
+                    "NNDescent-k{}-nt{}-e{}-dp{} (query)",
+                    knn_k_str, n_trees_str, epsilon_str, diversify_prob
                 ),
                 build_time_ms: build_time,
                 query_time_ms: query_time,

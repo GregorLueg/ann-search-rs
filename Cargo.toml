@@ -291,6 +291,10 @@ name = "profile_vamana"
 path = "benches/profile_vamana.rs"
 
 [[example]]
+name = "profile_nnd_query"
+path = "benches/profile_nnd_query.rs"
+
+[[example]]
 name = "profile_pq_query"
 path = "benches/profile_pq_query.rs"
 required-features = ["quantised"]

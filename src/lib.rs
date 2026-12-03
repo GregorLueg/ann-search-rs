@@ -1421,7 +1421,10 @@ where
 ///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
 /// * `index` - Reference to the built NNDescent index
 /// * `k` - Number of neighbours to return
-/// * `ef_search` -
+/// * `epsilon` - Search bound relaxation: the walk stops once no candidate
+///   is within the current kth distance relaxed by `epsilon`. Higher
+///   values improve recall at the cost of latency. `None` for the
+///   default (`0.2`).
 /// * `return_dist` - Shall the distances between the different points be
 ///   returned
 /// * `verbosity` - See [`Verbosity`]
@@ -1438,7 +1441,7 @@ pub fn query_nndescent_index<T>(
     query_mat: impl AnnMatrix<T>,
     index: &NNDescent<T>,
     k: usize,
-    ef_search: Option<usize>,
+    epsilon: Option<T>,
     return_dist: bool,
     verbosity: Verbosity,
 ) -> KnnOptionResult<T>
@@ -1450,7 +1453,7 @@ where
     let (queries, nq, dim) = query_mat.into_row_major();
 
     query_parallel("NNDescent index", nq, return_dist, verbosity, |i| {
-        index.query(&queries[i * dim..(i + 1) * dim], k, ef_search)
+        index.query(&queries[i * dim..(i + 1) * dim], k, epsilon)
     })
 }
 
@@ -1462,7 +1465,10 @@ where
 ///
 /// * `index` - Reference to the built NNDescent index
 /// * `k` - Number of neighbours to return
-/// * `ef_search` -
+/// * `epsilon` - Search bound relaxation: the walk stops once no candidate
+///   is within the current kth distance relaxed by `epsilon`. Higher
+///   values improve recall at the cost of latency. `None` for the
+///   default (`0.2`).
 /// * `return_dist` - Shall the distances between the different points be
 ///   returned
 /// * `verbosity` - See [`Verbosity`]
@@ -1478,7 +1484,7 @@ where
 pub fn query_nndescent_self<T>(
     index: &NNDescent<T>,
     k: usize,
-    ef_search: Option<usize>,
+    epsilon: Option<T>,
     return_dist: bool,
     verbosity: Verbosity,
 ) -> KnnOptionResult<T>
@@ -1487,13 +1493,13 @@ where
     NNDescent<T>: ApplySortedUpdates<T>,
     NNDescent<T>: NNDescentQuery<T>,
 {
-    index.generate_knn(k, ef_search, return_dist, verbosity)
+    index.generate_knn(k, epsilon, return_dist, verbosity)
 }
 
 /// Extract the kNN graph NN-Descent already built.
 ///
 /// No search is performed: this reshapes the graph produced during
-/// construction. [`query_nndescent_self`] runs a beam search per point instead,
+/// construction. [`query_nndescent_self`] runs a graph search per point instead,
 /// which lifts recall at orders of magnitude more cost.
 ///
 /// ### Params

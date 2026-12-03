@@ -90,8 +90,8 @@ ann_handle!(PyNnDescent, NnDescentInner, NNDescent, "NnDescent", {
     ///
     /// * `q` - Queries by features, matching the index's float type.
     /// * `k` - Neighbours per query.
-    /// * `ef_search` - Candidate list size, or `None` for the library's
-    ///   heuristic. Raise for recall.
+    /// * `epsilon` - Search bound relaxation, or `None` for the library's
+    ///   default (`0.2`). Raise for recall.
     /// * `return_distance` - Skips the copy into numpy, not the computation.
     /// * `verbose` - `0` quiet, `1` normal, `2` detailed. Prints to the process
     ///   stdout, not `sys.stdout`.
@@ -99,13 +99,13 @@ ann_handle!(PyNnDescent, NnDescentInner, NNDescent, "NnDescent", {
     /// ### Returns
     ///
     /// `(indices, distances)`, dense and padded. See [`QueryOut`].
-    #[pyo3(signature = (q, k, *, ef_search = None, return_distance = true, verbose = 0))]
+    #[pyo3(signature = (q, k, *, epsilon = None, return_distance = true, verbose = 0))]
     fn query<'py>(
         &self,
         py: Python<'py>,
         q: &Bound<'py, PyAny>,
         k: usize,
-        ef_search: Option<usize>,
+        epsilon: Option<f64>,
         return_distance: bool,
         verbose: usize,
     ) -> PyResult<QueryOut<'py>> {
@@ -115,7 +115,7 @@ ann_handle!(PyNnDescent, NnDescentInner, NNDescent, "NnDescent", {
                     (data, n, dim),
                     idx,
                     k,
-                    ef_search,
+                    epsilon.map(|e| e as f32),
                     return_distance,
                     parse_annsearch_verbosity(verbose),
                 )
@@ -125,7 +125,7 @@ ann_handle!(PyNnDescent, NnDescentInner, NNDescent, "NnDescent", {
                     (data, n, dim),
                     idx,
                     k,
-                    ef_search,
+                    epsilon,
                     return_distance,
                     parse_annsearch_verbosity(verbose),
                 )
@@ -141,7 +141,8 @@ ann_handle!(PyNnDescent, NnDescentInner, NNDescent, "NnDescent", {
     /// ### Params
     ///
     /// * `k` - Neighbours per point, capped by the build-time `k`.
-    /// * `ef_search` - Candidate list size, or `None` for the heuristic.
+    /// * `epsilon` - Search bound relaxation, or `None` for the library's
+    ///   default (`0.2`). Raise for recall.
     /// * `return_distance` - Skips the copy into numpy, not the computation.
     /// * `verbose` - `0` quiet, `1` normal, `2` detailed. Prints to the process
     ///   stdout, not `sys.stdout`.
@@ -149,12 +150,12 @@ ann_handle!(PyNnDescent, NnDescentInner, NNDescent, "NnDescent", {
     /// ### Returns
     ///
     /// `(indices, distances)` for every indexed point. See [`QueryOut`].
-    #[pyo3(signature = (k, *, ef_search = None, return_distance = true, verbose = 0))]
+    #[pyo3(signature = (k, *, epsilon = None, return_distance = true, verbose = 0))]
     fn query_self<'py>(
         &self,
         py: Python<'py>,
         k: usize,
-        ef_search: Option<usize>,
+        epsilon: Option<f64>,
         return_distance: bool,
         verbose: usize,
     ) -> PyResult<QueryOut<'py>> {
@@ -162,14 +163,14 @@ ann_handle!(PyNnDescent, NnDescentInner, NNDescent, "NnDescent", {
             NnDescentInner::F32(idx) => self_arm!(py, k, || query_nndescent_self(
                 idx,
                 k,
-                ef_search,
+                epsilon.map(|e| e as f32),
                 return_distance,
                 parse_annsearch_verbosity(verbose)
             )),
             NnDescentInner::F64(idx) => self_arm!(py, k, || query_nndescent_self(
                 idx,
                 k,
-                ef_search,
+                epsilon,
                 return_distance,
                 parse_annsearch_verbosity(verbose)
             )),

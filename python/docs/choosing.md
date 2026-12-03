@@ -42,7 +42,7 @@ Beyond that:
 | `NsgIndex` | no | pruned monotonic graph | yes | `ef_search` |
 | `PipnnIndex` | no | flat graph from leaf GEMMs, no beam searches | no | `ef_search` |
 | `RnnDescentIndex` | no | graph, pruned during descent | yes | `ef_search` |
-| `NNDescentIndex` | no | kNN graph | yes | `ef_search` |
+| `NNDescentIndex` | no | kNN graph | yes | `epsilon` |
 | `IvfIndex` | no | k-means Voronoi cells | no | `nprobe` |
 | `SoarIndex` | no | Voronoi cells with spilling | no | `nprobe` |
 | `AnnoyIndex` | no | random-projection forest | no | `search_budget` |
