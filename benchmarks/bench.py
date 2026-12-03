@@ -11,6 +11,7 @@ memory numbers are its own.
 
 import ctypes
 import gc
+import importlib.metadata
 import json
 import os
 import platform
@@ -50,6 +51,14 @@ RECALL_TARGETS_BY_DATASET: dict[str, tuple[float, ...]] = {
 }
 N_WARMUP: int = 100
 # Paths whose changes make a run's numbers differ from the recorded commit.
+#: Libraries ann-search is compared against, as their distributions are named.
+COMPARED: tuple[str, ...] = (
+    "annoy",
+    "faiss-cpu",
+    "hnswlib",
+    "pynndescent",
+    "usearch",
+)
 CODE_PATHS: tuple[str, ...] = (
     "src",
     "Cargo.toml",
@@ -274,8 +283,9 @@ def worker(dataset: str, threads: int, entry: str, out: Path) -> None:
 
 
 @beartype
-def run_info() -> dict[str, str]:
-    """Crate version of the installed binding, commit, date and machine."""
+def run_info() -> dict[str, object]:
+    """Crate version of the installed binding, commit, date, machine and the
+    versions of the libraries it is compared against."""
     import ann_search
 
     commit = subprocess.run(
@@ -309,7 +319,31 @@ def run_info() -> dict[str, str]:
         "commit": commit,
         "date": date.today().isoformat(),
         "cpu": cpu,
+        "libraries": {p: importlib.metadata.version(p) for p in COMPARED},
     }
+
+
+@beartype
+def run_info_line(infos: list[dict]) -> str:
+    """The italic stamp under a generated doc: crate, commit, date, machine and
+    the compared library versions of the newest run that recorded them."""
+    i = infos[0]
+    commits = sorted({x["commit"] for x in infos})
+    note = "" if len(commits) == 1 else f" Runs span commits {', '.join(commits)}."
+    libs = max(
+        (x for x in infos if "libraries" in x), key=lambda x: x["date"], default=None
+    )
+    versions = (
+        ""
+        if libs is None
+        else " Compared against "
+        + ", ".join(f"{k} {v}" for k, v in libs["libraries"].items())
+        + "."
+    )
+    return (
+        f"*ann-search-rs {i['version']} (commit {i['commit']}), run on {i['date']} "
+        f"on {i['cpu']}.{note}{versions}*"
+    )
 
 
 @click.command()
@@ -525,14 +559,7 @@ def summarise(template: Path, output: Path) -> None:
         doc = doc.replace(f"<!-- BENCH:{stem.name} -->", table)
 
     if infos:
-        i = infos[0]
-        commits = sorted({x["commit"] for x in infos})
-        note = "" if len(commits) == 1 else f" Runs span commits {', '.join(commits)}."
-        doc = doc.replace(
-            "<!-- RUNINFO -->",
-            f"*ann-search-rs {i['version']} (commit {i['commit']}), run on {i['date']} "
-            f"on {i['cpu']}.{note}*",
-        )
+        doc = doc.replace("<!-- RUNINFO -->", run_info_line(infos))
     output.write_text(doc)
     click.echo(f"Generated: {output}", err=True)
 

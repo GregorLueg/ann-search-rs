@@ -21,7 +21,7 @@ import numpy as np
 import polars as pl
 from beartype import beartype
 
-from bench import CACHE, LIBRARY_STYLE, MIB, REPO, footprint, run_info
+from bench import CACHE, LIBRARY_STYLE, MIB, REPO, footprint, run_info, run_info_line
 
 ###########
 # Globals #
@@ -34,6 +34,13 @@ DATASET: str = "tahoe-pca-32-euclidean"
 DATA_URL: str | None = None
 K: int = 15
 RECALL_TARGETS: tuple[float, ...] = (0.9, 0.95, 0.99)
+
+
+@beartype
+def beam(b: int) -> dict[str, object]:
+    """CAGRA beam overrides: width `b` with the default 3x iteration cap."""
+    return {"beam_width": b, "max_beam_iters": 3 * b}
+
 
 # One point per (build, knob) pair: (param label, build seconds, self seconds,
 # the (n, K) id matrix).
@@ -92,8 +99,17 @@ def timed(f: Callable[[], object]) -> tuple[float, object]:
 
 
 @beartype
-def ann_search_sweep(cls_name: str, knob: str | None, grid: list, **params: object):
-    """Build once, then one self-query per grid value."""
+def ann_search_sweep(
+    cls_name: str,
+    knob: str | Callable[[int], dict[str, object]] | None,
+    grid: list,
+    **params: object,
+):
+    """Build once, then one self-query per grid value.
+
+    `knob` is the search parameter the grid sweeps, or a function from a grid
+    value to the overrides, for indices whose knobs move together.
+    """
 
     @beartype
     def method(x: np.ndarray, threads: int) -> list[Point]:
@@ -103,7 +119,13 @@ def ann_search_sweep(cls_name: str, knob: str | None, grid: list, **params: obje
         build_s, index = timed(lambda: getattr(ann_search, cls_name)(**params).fit(x))
         points = []
         for p in grid:
-            kw = {} if knob is None else {knob: p}
+            match knob:
+                case None:
+                    kw = {}
+                case str():
+                    kw = {knob: p}
+                case _:
+                    kw = knob(p)
             s, ids = timed(
                 lambda kw=kw: index.kneighbors(
                     n_neighbors=K, return_distance=False, **kw
@@ -250,6 +272,8 @@ METHODS: dict[str, Method] = {
     "ann_search_gpu:nndescent_graph": ann_search_graph(
         "knn_graph_nndescent_gpu", [15, 30]
     ),
+    # The four beam knobs are all-or-nothing; keep the default 3x iteration cap.
+    "ann_search_gpu:pipnn": ann_search_sweep("PipnnGpuIndex", beam, [16, 32, 64, 128]),
     "ann_search_mlx:exhaustive": ann_search_sweep("ExhaustiveMlxIndex", None, [None]),
     "ann_search_mlx:ivf": ann_search_sweep("IvfMlxIndex", "nprobe", [4, 8, 16, 32]),
     "ann_search_mlx:nndescent": ann_search_extract(
@@ -258,6 +282,7 @@ METHODS: dict[str, Method] = {
     "ann_search_mlx:nndescent_graph": ann_search_graph(
         "knn_graph_nndescent_mlx", [15, 30]
     ),
+    "ann_search_mlx:pipnn": ann_search_sweep("PipnnMlxIndex", beam, [16, 32, 64, 128]),
     "pynndescent:nndescent": pynndescent_graph,
     "hnswlib:hnsw": hnswlib_self,
     "faiss:ivf": faiss_ivf_self,
@@ -457,15 +482,8 @@ def summarise(template: Path, output: Path) -> None:
     table = to_markdown(sweep)
     click.echo(table, err=True)
     infos = [json.loads(f.read_text()) for f in sorted(RESULTS.glob("run_info*"))]
-    i = infos[0]
-    commits = sorted({x["commit"] for x in infos})
-    note = "" if len(commits) == 1 else f" Runs span commits {', '.join(commits)}."
     doc = template.read_text().replace("<!-- BENCH:single_cell -->", table)
-    doc = doc.replace(
-        "<!-- RUNINFO -->",
-        f"*ann-search-rs {i['version']} (commit {i['commit']}), run on {i['date']} "
-        f"on {i['cpu']}.{note}*",
-    )
+    doc = doc.replace("<!-- RUNINFO -->", run_info_line(infos))
     output.write_text(doc)
     click.echo(f"Generated: {output}", err=True)
 
