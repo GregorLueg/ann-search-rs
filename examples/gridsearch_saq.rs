@@ -319,6 +319,8 @@ fn main() {
                 ef_construction,
                 &cli.distance,
                 Some(SaqParams::new(bits, true)),
+                None,
+                None,
                 seed,
                 Verbosity::Quiet,
             )

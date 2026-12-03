@@ -1,8 +1,9 @@
 //! SAQ codec for the quantised graph index.
 //!
 //! Implements [`GraphCodec`] over SAQ codes, so
-//! [`HnswQuantisedIndex`] serves SAQ the same way it serves RaBitQ. The PCA
-//! mean is the only centre, as in the exhaustive index.
+//! [`HnswQuantisedIndex`] serves SAQ the same way it serves RaBitQ. Every
+//! vector is coded as its residual to the nearest of `nlist` k-means
+//! centroids in PCA space, as in IVF-SAQ.
 //!
 //! The block-scanned layout of [`crate::binary::saq::scan`] splits each code
 //! into a sign plane interleaved across 32 vectors and the packed low bits.
@@ -11,12 +12,19 @@
 //! contiguous row, all segments back to back, read by one inner product per
 //! segment.
 //!
+//! ### The estimate
+//!
+//! With `o = x - c`, `|x - q|^2 = |o|^2 + |q - c|^2 - 2 <q - c, o>`, and per
+//! coded segment `<v, o> ~ rescale * <v, o_a>` for the code's grid point
+//! `o_a`. The query-independent part, `|o|^2 + 2 sum_s rescale_s <c_s,
+//! o_a,s>`, is one stored factor; `|q - c|^2` is one per cell per query.
+//!
 //! ### Reconstruction for the symmetric score
 //!
-//! Per segment the estimate is `<q, o> ~ rescale * <q, o_a>` with `o_a` the
-//! grid point of the code, linear in `q`, so a vertex reconstructs as
-//! `rescale * o_a` in each coded segment and zero in the dropped ones. Its
-//! squared norm is stored exactly, which is what stands in for `|q|^2`.
+//! The estimate is linear in the query, so a vertex reconstructs as `c +
+//! rescale * o_a` in each coded segment. Dropped segments keep only the
+//! centroid plus the residual's stored squared norm, which shifts every
+//! score from that vertex by the same amount and so leaves its ranking alone.
 
 use rayon::prelude::*;
 
@@ -28,14 +36,25 @@ use crate::quantised::hnsw_quantised::build::GraphBuildParams;
 use crate::quantised::hnsw_quantised::codec::GraphCodec;
 use crate::quantised::hnsw_quantised::index::HnswQuantisedIndex;
 use crate::utils::graph_utils::ThreadLocalSearchState;
+use crate::utils::k_means_utils::{assign_all_parallel, sample_vectors, train_centroids};
 use crate::utils::prefetch_read;
 use crate::utils::verbosity::BuildLog;
 use std::time::Instant;
 use thousands::*;
 
-/////////////////
+/// Training vectors drawn per centroid, matching [`crate::binary::ivf_saq`].
+const TRAIN_PER_CENTROID: usize = 256;
+
+/// Upper bound on the k-means training set.
+const MAX_TRAIN: usize = 250_000;
+
+/// Factors ahead of the per-segment rescales: the query-independent term
+/// and the squared residual norm over dropped segments.
+const LEAD_FACTORS: usize = 2;
+
+//////////////////
 // CodedSegment //
-/////////////////
+//////////////////
 
 /// Where one coded segment lives in a vertex's row.
 #[cfg_attr(
@@ -48,6 +67,8 @@ struct CodedSegment<T> {
     seg: SaqSegment,
     /// The segment's random rotation
     rotator: DenseRotator<T>,
+    /// Rotated centroid segments, `nlist * seg.dim`
+    centroids_rot: Vec<T>,
     /// Byte offset of the segment's code within a row
     offset: usize,
 }
@@ -56,6 +77,11 @@ impl<T: AnnSearchFloat> CodedSegment<T> {
     /// Grid step, `2 / 2^bits`.
     fn delta(&self) -> T {
         T::from_f64(2.0 / (1u64 << self.seg.bits) as f64).unwrap()
+    }
+
+    /// One rotated centroid segment.
+    fn centroid(&self, c: usize) -> &[T] {
+        &self.centroids_rot[c * self.seg.dim..(c + 1) * self.seg.dim]
     }
 }
 
@@ -71,8 +97,8 @@ pub struct SaqCodecQuery<T> {
     /// Per coded segment, `(delta / 2 - 1) * sum(q_rot)`: the grid offset's
     /// contribution to `<q, o_a>`
     offset: Vec<T>,
-    /// `|q|^2`
-    q2: T,
+    /// `|q - c|^2` per centroid
+    g_add: Vec<T>,
 }
 
 //////////////
@@ -94,11 +120,19 @@ pub struct SaqCodec<T> {
     segments: Vec<CodedSegment<T>>,
     /// Every segment, dropped ones included
     plan: Vec<SaqSegment>,
+    /// Centroids in PCA space, `nlist * padded_dim`
+    centroids: Vec<T>,
+    /// Number of centroids
+    nlist: usize,
+    /// Centroid each vertex was coded against
+    cluster: Vec<u32>,
     /// Full-width levels, `row_bytes` per vertex, plus [`LONG_CODE_PAD`]
     codes: Vec<u8>,
     /// Bytes per vertex row
     row_bytes: usize,
-    /// Per vertex, `|o|^2` then the rescale factor of every coded segment
+    /// Per vertex, `|o|^2 + 2 sum_s rescale_s <c_s, o_a,s>`, the squared
+    /// residual norm over dropped segments, then the rescale factor of every
+    /// coded segment
     factors: Vec<T>,
     /// Input dimensionality
     dim: usize,
@@ -124,18 +158,23 @@ where
     /// * `dim` - Number of features
     /// * `metric` - Distance metric the index answers in
     /// * `params` - Quantiser parameters
+    /// * `nlist` - Centroid count, `None` picks `sqrt(n)`
+    /// * `k_means_params` - Optional k-means settings
     /// * `seed` - Random seed
     /// * `verbosity` - Prints the stage lines at `Detailed`
     ///
     /// ### Returns
     ///
     /// The codec, or an error on an unsupported metric or parameters
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         vectors_flat: &[T],
         n: usize,
         dim: usize,
         metric: Dist,
         params: SaqParams,
+        nlist: Option<usize>,
+        k_means_params: Option<KMeansTrainingParams>,
         seed: usize,
         verbosity: Verbosity,
     ) -> Result<Self, AnnSearchErrors> {
@@ -143,8 +182,47 @@ where
             return Err(AnnSearchErrors::DistanceNotSupported(metric));
         }
         validate_params(&params)?;
-        let padded_dim = dim.next_multiple_of(SEGMENT_UNIT);
+        let pd = dim.next_multiple_of(SEGMENT_UNIT);
         let (space, pca) = fit_space(vectors_flat, n, dim, &params, seed, verbosity);
+
+        // Clustering runs in the space the walk searches, so always squared
+        // Euclidean, as in IVF-SAQ.
+        let nlist = nlist
+            .unwrap_or((n as f32).sqrt() as usize)
+            .clamp(1, n.max(1));
+        let n_train = (TRAIN_PER_CENTROID * nlist).min(MAX_TRAIN).min(n).max(1);
+        let start = Instant::now();
+        let (training, _) = sample_vectors(&pca, pd, n, n_train, seed);
+        let centroids = train_centroids(
+            &training,
+            pd,
+            n_train,
+            nlist,
+            &Dist::SquaredEuclidean,
+            k_means_params,
+            seed,
+            Verbosity::Quiet,
+        )?;
+        drop(training);
+        if verbosity.detailed_verbosity() {
+            println!(
+                " Trained k-means ({} centroids, {} samples) in {:.2?}",
+                nlist.separate_with_underscores(),
+                n_train.separate_with_underscores(),
+                start.elapsed()
+            );
+        }
+        let centroid_norms: Vec<T> = centroids.chunks_exact(pd).map(compute_l2_norm).collect();
+        let cluster = assign_all_parallel(
+            &pca,
+            &[],
+            pd,
+            n,
+            &centroids,
+            &centroid_norms,
+            nlist,
+            &Dist::SquaredEuclidean,
+        );
 
         let start = Instant::now();
         let mut offset = 0;
@@ -154,57 +232,84 @@ where
             .enumerate()
             .filter(|(_, s)| s.bits > 0)
             .map(|(s, &seg)| {
+                let rotator =
+                    DenseRotator::new(seg.dim, seed as u64 + SEGMENT_SEED_STRIDE * (s as u64 + 1));
+                let centroids_rot = centroids
+                    .chunks_exact(pd)
+                    .flat_map(|c| rotator.rotate(&c[seg.start..seg.start + seg.dim]))
+                    .collect();
                 let coded = CodedSegment {
                     seg,
-                    rotator: DenseRotator::new(
-                        seg.dim,
-                        seed as u64 + SEGMENT_SEED_STRIDE * (s as u64 + 1),
-                    ),
+                    rotator,
+                    centroids_rot,
                     offset,
                 };
                 offset += long_code_bytes(seg.dim, seg.bits);
                 coded
             })
             .collect();
+        let dropped: Vec<SaqSegment> = space
+            .plan
+            .iter()
+            .filter(|s| s.bits == 0)
+            .copied()
+            .collect();
         let row_bytes = offset;
-        let n_fac = 1 + segments.len();
+        let n_fac = LEAD_FACTORS + segments.len();
 
         let mut codes = vec![0u8; n * row_bytes + LONG_CODE_PAD];
         let mut factors = vec![T::zero(); n * n_fac];
-        // A zero-width row still needs one chunk per vertex for the zip.
-        let stride = row_bytes.max(1);
-        let mut scratch_codes = if row_bytes == 0 {
-            vec![0u8; n]
-        } else {
-            Vec::new()
+        let encode = |i: usize, row: &mut [u8], fac: &mut [T]| {
+            let c = cluster[i] as usize;
+            let o: Vec<T> = pca[i * pd..(i + 1) * pd]
+                .iter()
+                .zip(&centroids[c * pd..(c + 1) * pd])
+                .map(|(&x, &m)| x - m)
+                .collect();
+            let unc = dropped
+                .iter()
+                .map(|s| {
+                    let r = &o[s.start..s.start + s.dim];
+                    T::dot_simd(r, r)
+                })
+                .fold(T::zero(), |a, b| a + b);
+            let mut f_add = T::dot_simd(&o, &o).to_f64().unwrap();
+            for (s, cs) in segments.iter().enumerate() {
+                let rot = cs
+                    .rotator
+                    .rotate(&o[cs.seg.start..cs.seg.start + cs.seg.dim]);
+                let r32: Vec<f32> = rot.iter().map(|v| v.to_f32().unwrap()).collect();
+                let caq = caq_encode(&r32, cs.seg.bits, params.adjust_rounds, params.adjust_eps);
+                let cent_ip: f64 = caq
+                    .codes
+                    .iter()
+                    .zip(cs.centroid(c))
+                    .map(|(&l, &m)| ((l as f64 + 0.5) * caq.delta - 1.0) * m.to_f64().unwrap())
+                    .sum();
+                f_add += 2.0 * caq.fac_rescale * cent_ip;
+                let len = long_code_bytes(cs.seg.dim, cs.seg.bits);
+                pack_long_code(
+                    &caq.codes,
+                    cs.seg.bits,
+                    &mut row[cs.offset..cs.offset + len],
+                );
+                fac[LEAD_FACTORS + s] = T::from_f64(caq.fac_rescale).unwrap();
+            }
+            fac[0] = T::from_f64(f_add).unwrap();
+            fac[1] = unc;
         };
-        let code_rows = if row_bytes == 0 {
-            &mut scratch_codes[..]
+        if row_bytes == 0 {
+            factors
+                .par_chunks_mut(n_fac)
+                .enumerate()
+                .for_each(|(i, fac)| encode(i, &mut [], fac));
         } else {
-            &mut codes[..n * row_bytes]
-        };
-        code_rows
-            .par_chunks_mut(stride)
-            .zip(factors.par_chunks_mut(n_fac))
-            .enumerate()
-            .for_each(|(i, (row, fac))| {
-                let x = &pca[i * padded_dim..(i + 1) * padded_dim];
-                fac[0] = T::dot_simd(x, x);
-                for (s, cs) in segments.iter().enumerate() {
-                    let rot = cs
-                        .rotator
-                        .rotate(&x[cs.seg.start..cs.seg.start + cs.seg.dim]);
-                    let o: Vec<f32> = rot.iter().map(|v| v.to_f32().unwrap()).collect();
-                    let caq = caq_encode(&o, cs.seg.bits, params.adjust_rounds, params.adjust_eps);
-                    let len = long_code_bytes(cs.seg.dim, cs.seg.bits);
-                    pack_long_code(
-                        &caq.codes,
-                        cs.seg.bits,
-                        &mut row[cs.offset..cs.offset + len],
-                    );
-                    fac[1 + s] = T::from_f64(caq.fac_rescale).unwrap();
-                }
-            });
+            codes[..n * row_bytes]
+                .par_chunks_mut(row_bytes)
+                .zip(factors.par_chunks_mut(n_fac))
+                .enumerate()
+                .for_each(|(i, (row, fac))| encode(i, row, fac));
+        }
         if verbosity.detailed_verbosity() {
             println!(
                 " Encoded {} vectors in {:.2?}",
@@ -218,11 +323,14 @@ where
             components: space.components,
             segments,
             plan: space.plan,
+            centroids,
+            nlist,
+            cluster,
             codes,
             row_bytes,
             factors,
             dim,
-            padded_dim,
+            padded_dim: pd,
             n,
             metric,
         })
@@ -237,6 +345,15 @@ where
         &self.plan
     }
 
+    /// Number of centroids the codes were taken against.
+    ///
+    /// ### Returns
+    ///
+    /// Centroid count
+    pub fn nlist(&self) -> usize {
+        self.nlist
+    }
+
     /// Bytes held by the codec.
     ///
     /// ### Returns
@@ -245,30 +362,34 @@ where
     pub fn memory_usage_bytes(&self) -> usize {
         let t = std::mem::size_of::<T>();
         std::mem::size_of_val(self)
-            + (self.mean.capacity() + self.components.capacity() + self.factors.capacity()) * t
+            + (self.mean.capacity()
+                + self.components.capacity()
+                + self.centroids.capacity()
+                + self.factors.capacity())
+                * t
             + self
                 .segments
                 .iter()
-                .map(|s| s.rotator.memory_usage_bytes())
+                .map(|s| s.rotator.memory_usage_bytes() + s.centroids_rot.capacity() * t)
                 .sum::<usize>()
+            + self.cluster.capacity() * std::mem::size_of::<u32>()
             + self.codes.capacity()
     }
 
-    /// Prepare a query from its rotated segments.
+    /// Scale rotated query segments by `delta` and take their offsets.
     ///
     /// ### Params
     ///
-    /// * `rotated` - Rotated query per coded segment, back to back
-    /// * `q2` - `|q|^2`
+    /// * `rotated` - Rotated query per coded segment, back to back, scaled
+    ///   in place
     ///
     /// ### Returns
     ///
-    /// The prepared query
-    fn prepare(&self, mut rotated: Vec<T>, q2: T) -> SaqCodecQuery<T> {
+    /// The per-segment offsets
+    fn scale(&self, rotated: &mut [T]) -> Vec<T> {
         let half = T::from_f64(0.5).unwrap();
         let mut at = 0;
-        let offset = self
-            .segments
+        self.segments
             .iter()
             .map(|cs| {
                 let q = &mut rotated[at..at + cs.seg.dim];
@@ -278,41 +399,37 @@ where
                 q.iter_mut().for_each(|x| *x *= delta);
                 (delta * half - T::one()) * sum
             })
-            .collect();
-        SaqCodecQuery {
-            q_scaled: rotated,
-            offset,
-            q2,
-        }
+            .collect()
     }
 
-    /// Estimated squared distance from a prepared query to one vertex.
+    /// The estimate without `|q - c|^2`: `|o|^2 - 2 <q - c, o>`.
     ///
     /// ### Params
     ///
-    /// * `query` - Prepared query
+    /// * `q_scaled` - Scaled rotated query, see [`Self::scale`]
+    /// * `offset` - Its per-segment offsets
     /// * `id` - Vertex
     ///
     /// ### Returns
     ///
-    /// `|o|^2 + |q|^2 - 2 sum_s rescale_s <q_s, o_a,s>`
+    /// The vertex's part of the estimate
     #[inline]
-    fn estimate(&self, query: &SaqCodecQuery<T>, id: usize) -> T {
-        let n_fac = 1 + self.segments.len();
+    fn partial(&self, q_scaled: &[T], offset: &[T], id: usize) -> T {
+        let n_fac = LEAD_FACTORS + self.segments.len();
         let fac = &self.factors[id * n_fac..(id + 1) * n_fac];
         let row = &self.codes[id * self.row_bytes..];
         let mut ip = T::zero();
         let mut at = 0;
         for (s, cs) in self.segments.iter().enumerate() {
-            let q = &query.q_scaled[at..at + cs.seg.dim];
+            let q = &q_scaled[at..at + cs.seg.dim];
             at += cs.seg.dim;
             let lev = long_inner_product(q, &row[cs.offset..], cs.seg.bits);
-            ip += fac[1 + s] * (lev + query.offset[s]);
+            ip += fac[LEAD_FACTORS + s] * (lev + offset[s]);
         }
-        fac[0] + query.q2 - (ip + ip)
+        fac[0] - (ip + ip)
     }
 
-    /// Reconstruct a vertex in the rotated segment frames.
+    /// Reconstruct a vertex's coded segments in their rotated frames.
     ///
     /// ### Params
     ///
@@ -320,17 +437,20 @@ where
     ///
     /// ### Returns
     ///
-    /// `rescale * o_a` per coded segment, back to back
+    /// `c + rescale * o_a` per coded segment, back to back
     fn reconstruct(&self, id: usize) -> Vec<T> {
-        let n_fac = 1 + self.segments.len();
+        let n_fac = LEAD_FACTORS + self.segments.len();
+        let c = self.cluster[id] as usize;
         let row = &self.codes[id * self.row_bytes..];
         let mut out = Vec::with_capacity(self.segments.iter().map(|s| s.seg.dim).sum());
         for (s, cs) in self.segments.iter().enumerate() {
-            let rescale = self.factors[id * n_fac + 1 + s].to_f64().unwrap();
+            let rescale = self.factors[id * n_fac + LEAD_FACTORS + s]
+                .to_f64()
+                .unwrap();
             let delta = 2.0 / (1u64 << cs.seg.bits) as f64;
             let w = cs.seg.bits;
             let mask = (1u32 << w) - 1;
-            for d in 0..cs.seg.dim {
+            for (d, &m) in cs.centroid(c).iter().enumerate() {
                 // Levels pack eight to a `w`-byte group, little-endian.
                 let (g, j) = (d / 8, d % 8);
                 let at = cs.offset + g * w;
@@ -339,7 +459,8 @@ where
                     word |= (byte as u128) << (8 * b);
                 }
                 let level = ((word >> (j * w)) as u32 & mask) as f64;
-                out.push(T::from_f64(rescale * ((level + 0.5) * delta - 1.0)).unwrap());
+                let v = rescale * ((level + 0.5) * delta - 1.0);
+                out.push(m + T::from_f64(v).unwrap());
             }
         }
         out
@@ -382,19 +503,30 @@ where
             normalise_rows(&mut q, self.dim);
         }
         let q_pca = project_one(&q, &self.mean, &self.components, self.padded_dim);
-        let mut rotated = Vec::with_capacity(self.segments.iter().map(|s| s.seg.dim).sum());
+        let mut q_scaled = Vec::with_capacity(self.segments.iter().map(|s| s.seg.dim).sum());
         for cs in &self.segments {
-            rotated.extend(
+            q_scaled.extend(
                 cs.rotator
                     .rotate(&q_pca[cs.seg.start..cs.seg.start + cs.seg.dim]),
             );
         }
-        Ok(self.prepare(rotated, T::dot_simd(&q_pca, &q_pca)))
+        let offset = self.scale(&mut q_scaled);
+        // The rotations are orthogonal, so `|q - c|^2` is taken in PCA space.
+        let g_add = self
+            .centroids
+            .chunks_exact(self.padded_dim)
+            .map(|c| T::euclidean_simd(&q_pca, c))
+            .collect();
+        Ok(SaqCodecQuery {
+            q_scaled,
+            offset,
+            g_add,
+        })
     }
 
     #[inline]
     fn score(&self, query: &Self::Query, id: usize) -> T {
-        self.estimate(query, id)
+        query.g_add[self.cluster[id] as usize] + self.partial(&query.q_scaled, &query.offset, id)
     }
 
     #[inline(always)]
@@ -410,13 +542,34 @@ where
                 prefetch_read((start + l * 64) as *const u8);
             }
         }
-        prefetch_read(self.factors[id * (1 + self.segments.len())..].as_ptr());
+        prefetch_read(self.factors[id * (LEAD_FACTORS + self.segments.len())..].as_ptr());
+        prefetch_read(&self.cluster[id] as *const u32);
     }
 
     fn score_sym(&self, a: usize, b: usize) -> T {
-        let q2 = self.factors[a * (1 + self.segments.len())];
-        let query = self.prepare(self.reconstruct(a), q2);
-        self.estimate(&query, b)
+        let (ca, cb) = (self.cluster[a] as usize, self.cluster[b] as usize);
+        let mut rec = self.reconstruct(a);
+
+        // `|a - c_b|^2`: coded segments from the reconstruction, dropped
+        // segments from the centroids plus `a`'s own residual norm there.
+        let mut g = self.factors[a * (LEAD_FACTORS + self.segments.len()) + 1];
+        let mut at = 0;
+        for cs in &self.segments {
+            g += T::euclidean_simd(&rec[at..at + cs.seg.dim], cs.centroid(cb));
+            at += cs.seg.dim;
+        }
+        let pd = self.padded_dim;
+        let (cent_a, cent_b) = (
+            &self.centroids[ca * pd..(ca + 1) * pd],
+            &self.centroids[cb * pd..(cb + 1) * pd],
+        );
+        for s in self.plan.iter().filter(|s| s.bits == 0) {
+            let r = s.start..s.start + s.dim;
+            g += T::euclidean_simd(&cent_a[r.clone()], &cent_b[r]);
+        }
+
+        let offset = self.scale(&mut rec);
+        g + self.partial(&rec, &offset, b)
     }
 
     #[inline]
@@ -445,7 +598,8 @@ where
     /// Encode and build in one step.
     ///
     /// The graph is linked on **exact** distances and the float vectors are
-    /// dropped afterwards, as for [`crate::binary::rabitq::codec::HnswRaBitQIndex`].
+    /// dropped afterwards, as for
+    /// [`crate::binary::rabitq::codec::HnswRaBitQIndex`].
     ///
     /// ### Params
     ///
@@ -454,6 +608,8 @@ where
     /// * `ef_construction` - Construction beam width
     /// * `metric` - Distance metric; Manhattan is not supported
     /// * `params` - Quantiser parameters, see [`SaqParams`]
+    /// * `nlist` - Centroid count for the codes, `None` picks `sqrt(n)`
+    /// * `k_means_params` - Optional k-means settings
     /// * `seed` - Random seed, for reproducibility
     /// * `verbosity` - `Normal` prints start and end, `Detailed` adds the
     ///   encoding and the per-layer insertion
@@ -461,12 +617,15 @@ where
     /// ### Returns
     ///
     /// The built index, or an error on an unsupported metric or parameters
+    #[allow(clippy::too_many_arguments)]
     pub fn build_saq(
         data: impl AnnMatrix<T>,
         m: usize,
         ef_construction: usize,
         metric: Dist,
         params: SaqParams,
+        nlist: Option<usize>,
+        k_means_params: Option<KMeansTrainingParams>,
         seed: usize,
         verbosity: Verbosity,
     ) -> Result<Self, AnnSearchErrors> {
@@ -476,7 +635,17 @@ where
             normalise_rows(&mut flat, dim);
         }
 
-        let codec = SaqCodec::encode(&flat, n, dim, metric, params, seed, verbosity)?;
+        let codec = SaqCodec::encode(
+            &flat,
+            n,
+            dim,
+            metric,
+            params,
+            nlist,
+            k_means_params,
+            seed,
+            verbosity,
+        )?;
 
         let params = GraphBuildParams::new(m, ef_construction, seed, verbosity);
         let (graph, hierarchy) = Self::build_topology(&codec, &params, |a, b| {
@@ -555,6 +724,8 @@ mod tests {
             200,
             metric,
             SaqParams::new(bits, true),
+            None,
+            None,
             42,
             Verbosity::Quiet,
         )
@@ -572,8 +743,8 @@ mod tests {
         hits as f64 / (100 * k) as f64
     }
 
-    /// The codec estimate equals the IVF-SAQ formula on the dequantised grid:
-    /// against the exact distance it must be close at many bits.
+    /// At many bits both scores must sit close to the exact distance, across
+    /// cells: the dataset is split into eight.
     #[test]
     fn test_estimate_tracks_exact_distance_at_high_bits() {
         let (n, dim) = (1_000, 64);
@@ -584,6 +755,8 @@ mod tests {
             dim,
             Dist::SquaredEuclidean,
             SaqParams::new(10.0, true),
+            Some(8),
+            None,
             42,
             Verbosity::Quiet,
         )

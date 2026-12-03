@@ -6439,6 +6439,10 @@ where
 ///   not supported.
 /// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
 ///   defaults. `var_bound_m` is unused here.
+/// * `nlist` - Centroid count the codes are taken against. `None` picks
+///   `sqrt(n)`
+/// * `k_means_params` - Optional k-means settings, see
+///   [`KMeansTrainingParams`]
 /// * `seed` - Random seed for reproducibility
 /// * `verbosity` - See [`Verbosity`]
 ///
@@ -6451,12 +6455,15 @@ where
 ///
 /// The float vectors are not retained. Returned distances are estimates from
 /// the codes.
+#[allow(clippy::too_many_arguments)]
 pub fn build_hnsw_saq_index<T>(
     mat: impl AnnMatrix<T>,
     m: usize,
     ef_construction: usize,
     dist_metric: &str,
     saq_params: Option<SaqParams>,
+    nlist: Option<usize>,
+    k_means_params: Option<KMeansTrainingParams>,
     seed: usize,
     verbosity: Verbosity,
 ) -> Result<HnswSaqIndex<T>, AnnSearchErrors>
@@ -6476,6 +6483,8 @@ where
         ef_construction,
         metric,
         saq_params.unwrap_or_default(),
+        nlist,
+        k_means_params,
         seed,
         verbosity,
     )
