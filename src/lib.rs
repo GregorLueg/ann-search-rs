@@ -5612,14 +5612,16 @@ pub fn query_ivf_index_saq<T>(
 where
     T: AnnSearchFloat + Pod,
 {
-    let (queries, nq, dim) = query_mat.into_row_major();
-    query_parallel("IVF-SAQ index", nq, return_dist, verbosity, |i| {
-        let q = &queries[i * dim..(i + 1) * dim];
-        match rerank_factor {
-            Some(f) => index.query_reranking(q, k, nprobe, f),
-            None => index.query(q, k, nprobe),
-        }
-    })
+    let (queries, _, dim) = query_mat.into_row_major();
+    index.query_batch(
+        &queries,
+        dim,
+        k,
+        nprobe,
+        rerank_factor,
+        return_dist,
+        verbosity,
+    )
 }
 
 #[cfg(feature = "binary")]

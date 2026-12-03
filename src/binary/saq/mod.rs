@@ -24,6 +24,11 @@ use crate::prelude::*;
 /// bits are exactly `w` bytes.
 const LONG_GROUP: usize = 8;
 
+/// Readable bytes past the last long code. Every group is then read with one
+/// fixed 16-byte load; copying exactly `width` bytes instead compiles to a
+/// `memcpy` call per eight dimensions.
+pub const LONG_CODE_PAD: usize = 16;
+
 /// Bytes a packed long code occupies.
 ///
 /// ### Params
@@ -63,12 +68,15 @@ pub fn pack_long_code(levels: &[u16], width: usize, out: &mut [u8]) {
 
 /// Inner product of a query with one packed long code.
 ///
-/// Reads the code in place, one `width`-byte group per eight dimensions.
+/// Reads the code in place, one `width`-byte group per eight dimensions, with
+/// a 16-byte load that runs past the group. Dispatches to a kernel with the
+/// width fixed at compile time, so the shifts are constants.
 ///
 /// ### Params
 ///
 /// * `query` - Rotated query segment, length a multiple of 8
-/// * `code` - Packed levels, see [`pack_long_code`]
+/// * `code` - Packed levels, see [`pack_long_code`], followed by at least
+///   [`LONG_CODE_PAD`] readable bytes
 /// * `width` - Bits per level, `1..=12`
 ///
 /// ### Returns
@@ -76,21 +84,55 @@ pub fn pack_long_code(levels: &[u16], width: usize, out: &mut [u8]) {
 /// `<q, levels>`
 #[inline]
 pub fn long_inner_product<T: AnnSearchFloat>(query: &[T], code: &[u8], width: usize) -> T {
-    let mask = (1u128 << width) - 1;
+    match width {
+        1 => long_ip::<T, 1>(query, code),
+        2 => long_ip::<T, 2>(query, code),
+        3 => long_ip::<T, 3>(query, code),
+        4 => long_ip::<T, 4>(query, code),
+        5 => long_ip::<T, 5>(query, code),
+        6 => long_ip::<T, 6>(query, code),
+        7 => long_ip::<T, 7>(query, code),
+        8 => long_ip::<T, 8>(query, code),
+        9 => long_ip::<T, 9>(query, code),
+        10 => long_ip::<T, 10>(query, code),
+        11 => long_ip::<T, 11>(query, code),
+        12 => long_ip::<T, 12>(query, code),
+        _ => panic!("long code width {width} outside 1..=12"),
+    }
+}
+
+/// [`long_inner_product`] at a fixed width.
+///
+/// Up to 8 bits the eight levels of a group fit one `u64`; above, a `u128`.
+///
+/// ### Params
+///
+/// * `query` - Rotated query segment, length a multiple of 8
+/// * `code` - Packed levels plus [`LONG_CODE_PAD`] readable bytes
+///
+/// ### Returns
+///
+/// `<q, levels>`
+#[inline]
+fn long_ip<T: AnnSearchFloat, const W: usize>(query: &[T], code: &[u8]) -> T {
     // One accumulator per lane so the adds do not form one serial chain.
     let mut acc = [T::zero(); LONG_GROUP];
-    for (q, bytes) in query
-        .as_chunks::<LONG_GROUP>()
-        .0
-        .iter()
-        .zip(code.chunks_exact(width))
-    {
-        let mut buf = [0u8; 16];
-        buf[..width].copy_from_slice(bytes);
-        let word = u128::from_le_bytes(buf);
-        for j in 0..LONG_GROUP {
-            let level = ((word >> (j * width)) & mask) as u32;
-            acc[j] += q[j] * T::from_u32(level).unwrap_or_else(T::zero);
+    for (g, q) in query.as_chunks::<LONG_GROUP>().0.iter().enumerate() {
+        let at = g * W;
+        if W <= 8 {
+            let word = u64::from_le_bytes(code[at..at + 8].try_into().unwrap());
+            let mask = (1u64 << W) - 1;
+            for j in 0..LONG_GROUP {
+                let level = ((word >> (j * W)) & mask) as u32;
+                acc[j] += q[j] * T::from_u32(level).unwrap_or_else(T::zero);
+            }
+        } else {
+            let word = u128::from_le_bytes(code[at..at + 16].try_into().unwrap());
+            let mask = (1u128 << W) - 1;
+            for j in 0..LONG_GROUP {
+                let level = ((word >> (j * W)) & mask) as u32;
+                acc[j] += q[j] * T::from_u32(level).unwrap_or_else(T::zero);
+            }
         }
     }
     acc.iter().fold(T::zero(), |a, &b| a + b)
@@ -112,8 +154,8 @@ mod tests {
                 .map(|j| ((j * 7 + 3) % (1 << width)) as u16)
                 .collect();
             let q: Vec<f64> = (0..dim).map(|j| (j as f64 * 0.37).sin()).collect();
-            let mut code = vec![0u8; long_code_bytes(dim, width)];
-            pack_long_code(&levels, width, &mut code);
+            let mut code = vec![0u8; long_code_bytes(dim, width) + LONG_CODE_PAD];
+            pack_long_code(&levels, width, &mut code[..long_code_bytes(dim, width)]);
             let expected: f64 = levels.iter().zip(&q).map(|(&l, &x)| l as f64 * x).sum();
             let got = long_inner_product(&q, &code, width);
             assert!((got - expected).abs() < 1e-9, "width {width}");

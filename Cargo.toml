@@ -304,6 +304,11 @@ name = "bench_saq"
 path = "benches/bench_saq.rs"
 required-features = ["binary"]
 
+[[example]]
+name = "profile_saq"
+path = "benches/profile_saq.rs"
+required-features = ["binary"]
+
 ##################
 # Other examples #
 ##################

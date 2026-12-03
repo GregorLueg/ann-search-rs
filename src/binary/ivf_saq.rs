@@ -12,6 +12,7 @@ use bytemuck::Pod;
 use faer::{Accum, Mat, MatRef, Par, Side};
 use rayon::prelude::*;
 use std::collections::BinaryHeap;
+use std::num::NonZero;
 use std::path::Path;
 use std::time::Instant;
 use thousands::*;
@@ -46,6 +47,14 @@ const ONE_BIT_BOUND: f64 = 0.58;
 
 /// Rows projected per GEMM tile in the PCA transform.
 const PROJECT_TILE: usize = 4096;
+
+/// Queries prepared together on the batch path: one GEMM each for the PCA
+/// projection, the segment rotations and the centroid distances, then a
+/// parallel scan. Bounds the prepared buffers. Not tuned.
+const QUERY_TILE: usize = 1024;
+
+/// One query's result: neighbour indices and their distances.
+type QueryHit<T> = (Vec<usize>, Vec<T>);
 
 /// Most rows k-means trains on.
 const MAX_K_MEANS_SAMPLES: usize = 250_000;
@@ -133,11 +142,19 @@ struct SegmentStore<T> {
     centroids_rot: Vec<T>,
     /// Fast-scan sign planes, one per cluster; empty at zero bits
     blocked: Vec<BlockedCodes>,
-    /// `|o|` per vector
+    /// `|o|` per vector, then one block of zero padding so a block can be
+    /// read whole
     norms: Vec<T>,
     /// CAQ rescale factor per vector; empty at zero bits
     rescale: Vec<T>,
-    /// Packed low bits, `long_bytes` per vector
+    /// `<2 x_b - 1, c>` per vector: the sign plane against its own rotated
+    /// centroid, so the fast-scan table can be built on the query alone.
+    /// Empty at zero bits.
+    cent_sign: Vec<T>,
+    /// `<o_a, c>` per vector on the normalised grid, the same correction for
+    /// the full-width estimate. Empty at zero bits.
+    cent_ip: Vec<T>,
+    /// Packed low bits, `long_bytes` per vector, plus [`LONG_CODE_PAD`]
     long_codes: Vec<u8>,
     /// Bytes per long code; zero below two bits
     long_bytes: usize,
@@ -160,21 +177,28 @@ impl<T: AnnSearchFloat> SegmentStore<T> {
                 .iter()
                 .map(|b| b.data.capacity() + std::mem::size_of::<BlockedCodes>())
                 .sum::<usize>()
-            + (self.norms.capacity() + self.rescale.capacity()) * t
+            + (self.norms.capacity()
+                + self.rescale.capacity()
+                + self.cent_sign.capacity()
+                + self.cent_ip.capacity())
+                * t
             + self.long_codes.capacity()
     }
 }
 
-/// Per-cluster query state of one segment.
+/// Query state of one segment, shared by every probed cluster.
+///
+/// Both estimates are linear in the query, so they are taken against the
+/// rotated query itself and the cluster enters through the per-vector
+/// centroid terms (`cent_sign`, `cent_ip`) and `|q - c|^2`. The reference
+/// rebuilds its tables on `q - c` per cluster instead.
 struct SegmentQuery<T> {
-    /// Rotated query residual against the cluster's centroid segment
-    resid: Vec<T>,
-    /// `|q - c|^2` over the segment
-    q2: T,
-    /// `sum(q - c)`
+    /// Rotated query segment
+    q_rot: Vec<T>,
+    /// `sum(q_rot)`
     sum: T,
-    /// `|q - c|`
-    qnorm: T,
+    /// Width of the variance-only bound
+    bound: T,
     /// Fast-scan table; `None` at zero bits
     lut: Option<QueryLut>,
     /// Exact sign sums for the full-width estimate; empty at zero bits
@@ -552,18 +576,7 @@ where
         k: usize,
         nprobe: Option<usize>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        let two = T::one() + T::one();
-        Ok(self
-            .scan(query_vec, k, nprobe)?
-            .into_iter()
-            .map(|(d, i)| {
-                let d = d.0.max(T::zero());
-                match self.metric {
-                    Dist::Cosine => (i, d / two),
-                    _ => (i, d),
-                }
-            })
-            .unzip())
+        Ok(self.estimates(self.scan(query_vec, k, nprobe)?))
     }
 
     /// Query with exact reranking of the best `rerank_factor * k` estimates
@@ -585,11 +598,212 @@ where
         nprobe: Option<usize>,
         rerank_factor: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
+        let candidates = self.scan(query_vec, k * rerank_factor.max(1), nprobe)?;
+        self.rerank(query_vec, candidates, k)
+    }
+
+    /// Query a batch on the tiled path
+    ///
+    /// Per tile of [`QUERY_TILE`] queries, the PCA projection, the segment
+    /// rotations and the centroid distances are one GEMM each, then the
+    /// queries scan in parallel. Same results as [`Self::query`] and
+    /// [`Self::query_reranking`] up to float rounding.
+    ///
+    /// ### Params
+    ///
+    /// * `queries` - Row-major queries
+    /// * `dim` - Columns of `queries`
+    /// * `k` - Number of neighbours
+    /// * `nprobe` - Number of IVF cells to probe. If None, uses sqrt(nlist)
+    /// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates
+    ///   exactly, `None` returns the estimates
+    /// * `return_dist` - Whether to return distances
+    /// * `verbosity` - Prints start, progress and end
+    ///
+    /// ### Returns
+    ///
+    /// Tuple of (knn_indices, optional distances)
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_batch(
+        &self,
+        queries: &[T],
+        dim: usize,
+        k: usize,
+        nprobe: Option<usize>,
+        rerank_factor: Option<usize>,
+        return_dist: bool,
+        verbosity: Verbosity,
+    ) -> KnnOptionResult<T> {
+        if dim != self.dim {
+            return Err(AnnSearchErrors::DimensionMismatch {
+                index_dim: self.dim,
+                query_dim: dim,
+            });
+        }
+        if rerank_factor.is_some() && self.vector_store.is_none() {
+            return Err(AnnSearchErrors::VectorStoreNotAvailable);
+        }
+        let nq = queries.len() / dim;
+        let progress = QueryProgress::new("IVF-SAQ index", nq, false, verbosity);
+        let mut results = Vec::with_capacity(nq);
+        for tile in queries.chunks(QUERY_TILE * dim) {
+            results.extend(self.query_tile(tile, k, nprobe, rerank_factor, &progress)?);
+        }
+        progress.finish();
+        Ok(pack_knn_results(results, return_dist))
+    }
+
+    /// One tile of [`Self::query_batch`].
+    ///
+    /// ### Params
+    ///
+    /// * `rows` - Row-major queries, `dim` per row
+    /// * `k` - Number of neighbours
+    /// * `nprobe` - Number of IVF cells to probe. If None, uses sqrt(nlist)
+    /// * `rerank_factor` - Rerank shortlist as a multiple of `k`, if any
+    /// * `progress` - Ticked once per query
+    ///
+    /// ### Returns
+    ///
+    /// Per query, (indices, distances)
+    fn query_tile(
+        &self,
+        rows: &[T],
+        k: usize,
+        nprobe: Option<usize>,
+        rerank_factor: Option<usize>,
+        progress: &QueryProgress,
+    ) -> Result<Vec<QueryHit<T>>, AnnSearchErrors> {
+        let (dim, pd) = (self.dim, self.padded_dim);
+        let nt = rows.len() / dim;
+        let nprobe = self.resolve_nprobe(nprobe);
+        let k_scan = (k * rerank_factor.unwrap_or(1).max(1)).min(self.n);
+        let par = Par::Rayon(NonZero::new(rayon::current_num_threads().max(1)).unwrap());
+
+        let mut normed = rows.to_vec();
+        if self.metric == Dist::Cosine {
+            normed.chunks_exact_mut(dim).for_each(|q| {
+                let norm = compute_l2_norm(q);
+                if norm > T::epsilon() {
+                    q.iter_mut().for_each(|x| *x /= norm);
+                }
+            });
+        }
+        let q_pca = project_all(&normed, nt, dim, pd, &self.mean, &self.components);
+        let q_pca_mat = MatRef::from_row_major_slice(&q_pca, nt, pd);
+
+        // Per segment, the rotated queries, `nt * seg.dim`
+        let q_rot: Vec<Vec<T>> = self
+            .segments
+            .iter()
+            .map(|s| {
+                let d = s.seg.dim;
+                let rot = MatRef::from_row_major_slice(s.rotator.matrix(), d, d);
+                let mut out = Mat::<T>::zeros(nt, d);
+                gemm(
+                    out.as_mut(),
+                    Accum::Replace,
+                    q_pca_mat.subcols(s.seg.start, d),
+                    rot.transpose(),
+                    T::one(),
+                    par,
+                );
+                let mut flat = Vec::with_capacity(nt * d);
+                for i in 0..nt {
+                    flat.extend((0..d).map(|j| out[(i, j)]));
+                }
+                flat
+            })
+            .collect();
+
+        // |c|^2 - 2 <q, c>: the centroid ranking without the |q|^2 constant
+        let cent = MatRef::from_row_major_slice(&self.centroids, self.nlist, pd);
+        let mut dots = Mat::<T>::zeros(nt, self.nlist);
+        gemm(
+            dots.as_mut(),
+            Accum::Replace,
+            q_pca_mat,
+            cent.transpose(),
+            T::one(),
+            par,
+        );
+        let two = T::one() + T::one();
+
+        (0..nt)
+            .into_par_iter()
+            .map(|i| {
+                let mut cluster_dists: Vec<(T, usize)> = (0..self.nlist)
+                    .map(|c| {
+                        let n = self.centroids_norm[c];
+                        (n * n - two * dots[(i, c)], c)
+                    })
+                    .collect();
+                let rot: Vec<&[T]> = self
+                    .segments
+                    .iter()
+                    .zip(&q_rot)
+                    .map(|(s, r)| &r[i * s.seg.dim..(i + 1) * s.seg.dim])
+                    .collect();
+                let cands = self.scan_prepared(
+                    &q_pca[i * pd..(i + 1) * pd],
+                    &rot,
+                    &mut cluster_dists,
+                    k_scan,
+                    nprobe,
+                )?;
+                progress.tick();
+                match rerank_factor {
+                    Some(_) => self.rerank(&rows[i * dim..(i + 1) * dim], cands, k),
+                    None => Ok(self.estimates(cands)),
+                }
+            })
+            .collect()
+    }
+
+    /// Estimates as returned to the caller: clamped at zero, halved for cosine.
+    ///
+    /// ### Params
+    ///
+    /// * `cands` - `(estimate, index)` pairs, ascending
+    ///
+    /// ### Returns
+    ///
+    /// Tuple of (indices, distances)
+    fn estimates(&self, cands: Vec<(OrderedFloat<T>, usize)>) -> (Vec<usize>, Vec<T>) {
+        let two = T::one() + T::one();
+        cands
+            .into_iter()
+            .map(|(d, i)| {
+                let d = d.0.max(T::zero());
+                match self.metric {
+                    Dist::Cosine => (i, d / two),
+                    _ => (i, d),
+                }
+            })
+            .unzip()
+    }
+
+    /// Exact distances from the vector store for a shortlist, best `k` kept.
+    ///
+    /// ### Params
+    ///
+    /// * `query_vec` - The query as given
+    /// * `candidates` - Shortlist from the scan
+    /// * `k` - Number of neighbours
+    ///
+    /// ### Returns
+    ///
+    /// Tuple of (indices, exact distances)
+    fn rerank(
+        &self,
+        query_vec: &[T],
+        candidates: Vec<(OrderedFloat<T>, usize)>,
+        k: usize,
+    ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         let store = self
             .vector_store
             .as_ref()
             .ok_or(AnnSearchErrors::VectorStoreNotAvailable)?;
-        let candidates = self.scan(query_vec, k * rerank_factor.max(1), nprobe)?;
         let query_norm = compute_l2_norm(query_vec);
 
         let mut scored: Vec<(T, usize)> = candidates
@@ -635,17 +849,16 @@ where
             .ok_or(AnnSearchErrors::VectorStoreNotAvailable)?;
         let progress = QueryProgress::new("IVF-SAQ index", self.n, true, verbosity);
 
-        let results: Vec<(Vec<usize>, Vec<T>)> = (0..self.n)
-            .into_par_iter()
-            .map(|i| {
-                let row = store.row(i);
-                progress.tick();
-                match rerank_factor {
-                    Some(f) => self.query_reranking(&row, k, nprobe, f),
-                    None => self.query(&row, k, nprobe),
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut results = Vec::with_capacity(self.n);
+        let mut rows = vec![T::zero(); QUERY_TILE.min(self.n) * self.dim];
+        for lo in (0..self.n).step_by(QUERY_TILE) {
+            let hi = (lo + QUERY_TILE).min(self.n);
+            let tile = &mut rows[..(hi - lo) * self.dim];
+            tile.par_chunks_mut(self.dim)
+                .enumerate()
+                .for_each(|(j, r)| r.copy_from_slice(&store.row(lo + j)));
+            results.extend(self.query_tile(tile, k, nprobe, rerank_factor, &progress)?);
+        }
         progress.finish();
 
         Ok(pack_knn_results(results, return_dist))
@@ -718,10 +931,7 @@ where
                 query_dim: query_vec.len(),
             });
         }
-        let k = k.min(self.n);
-        let nprobe = nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist);
+        let nprobe = self.resolve_nprobe(nprobe);
 
         let mut q = query_vec.to_vec();
         if self.metric == Dist::Cosine {
@@ -731,41 +941,76 @@ where
             }
         }
         let q_pca = self.project(&q);
-
-        // Per segment: the rotated query and the variance-only bound, which
-        // the reference takes on the PCA query, not its residual.
-        let prepared: Vec<(Vec<T>, T)> = self
+        let q_rot: Vec<Vec<T>> = self
             .segments
             .iter()
             .map(|s| {
-                let range = s.seg.start..s.seg.start + s.seg.dim;
-                let vars: T = q_pca[range.clone()]
-                    .iter()
-                    .zip(&self.variance[range.clone()])
-                    .fold(T::zero(), |a, (&x, &v)| a + v * x * x);
-                (
-                    s.rotator.rotate(&q_pca[range]),
-                    self.var_bound_m * vars.sqrt(),
-                )
+                s.rotator
+                    .rotate(&q_pca[s.seg.start..s.seg.start + s.seg.dim])
             })
             .collect();
-
+        let rot: Vec<&[T]> = q_rot.iter().map(|r| r.as_slice()).collect();
         let mut cluster_dists = self.get_centroids_prenorm(&q_pca, nprobe);
-        let probed = select_probed_clusters(&mut cluster_dists, &self.offsets, nprobe, k);
+        self.scan_prepared(&q_pca, &rot, &mut cluster_dists, k.min(self.n), nprobe)
+    }
+
+    /// `nprobe` as given, else `sqrt(nlist)`, capped at `nlist`.
+    ///
+    /// ### Params
+    ///
+    /// * `nprobe` - Requested cells, if any
+    ///
+    /// ### Returns
+    ///
+    /// Cells to probe
+    fn resolve_nprobe(&self, nprobe: Option<usize>) -> usize {
+        nprobe
+            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
+            .min(self.nlist)
+    }
+
+    /// The scan once the query is projected, rotated and ranked against the
+    /// centroids.
+    ///
+    /// ### Params
+    ///
+    /// * `q_pca` - Query in PCA coordinates, `padded_dim` long
+    /// * `q_rot` - Rotated query per segment
+    /// * `cluster_dists` - `(rank key, cluster)` for every cluster
+    /// * `k` - Number of neighbours, at most `n`
+    /// * `nprobe` - Cells to probe
+    ///
+    /// ### Returns
+    ///
+    /// `(estimated squared distance, original index)` pairs, ascending
+    fn scan_prepared(
+        &self,
+        q_pca: &[T],
+        q_rot: &[&[T]],
+        cluster_dists: &mut [(T, usize)],
+        k: usize,
+        nprobe: usize,
+    ) -> Result<Vec<(OrderedFloat<T>, usize)>, AnnSearchErrors> {
+        let sq: Vec<SegmentQuery<T>> = self
+            .segments
+            .iter()
+            .zip(q_rot)
+            .map(|(s, r)| segment_query(s, q_pca, r, &self.variance, self.var_bound_m))
+            .collect::<Result<_, _>>()?;
+
+        let probed = select_probed_clusters(cluster_dists, &self.offsets, nprobe, k);
 
         let mut heap: BinaryHeap<(OrderedFloat<T>, usize)> = BinaryHeap::with_capacity(k + 1);
+        let mut q2 = vec![T::zero(); self.segments.len()];
         for c in probed {
-            let sq: Vec<SegmentQuery<T>> = self
-                .segments
-                .iter()
-                .zip(&prepared)
-                .map(|(s, (q_rot, _))| segment_query(s, q_rot, c))
-                .collect::<Result<_, _>>()?;
-            let bounds: Vec<T> = prepared.iter().map(|p| p.1).collect();
+            for ((d, s), q) in q2.iter_mut().zip(&self.segments).zip(&sq) {
+                let dim = s.seg.dim;
+                *d = T::euclidean_simd(&q.q_rot, &s.centroids_rot[c * dim..(c + 1) * dim]);
+            }
             if self.segments.len() == 1 {
-                self.scan_cluster_single(c, &sq[0], k, &mut heap);
+                self.scan_cluster_single(c, &sq[0], q2[0], k, &mut heap);
             } else {
-                self.scan_cluster(c, &sq, &bounds, k, &mut heap);
+                self.scan_cluster(c, &sq, &q2, k, &mut heap);
             }
         }
         Ok(heap.into_sorted_vec())
@@ -781,13 +1026,15 @@ where
     /// ### Params
     ///
     /// * `c` - Cluster
-    /// * `sq` - Query state of the segment for this cluster
+    /// * `sq` - Query state of the segment
+    /// * `q2` - `|q - c|^2` over the segment
     /// * `k` - Number of neighbours
     /// * `heap` - Max-heap of the best `k` so far
     fn scan_cluster_single(
         &self,
         c: usize,
         sq: &SegmentQuery<T>,
+        q2: T,
         k: usize,
         heap: &mut BinaryHeap<(OrderedFloat<T>, usize)>,
     ) {
@@ -797,12 +1044,12 @@ where
         let mut fast = [T::zero(); BLOCK];
         for blk in 0..size.div_ceil(BLOCK) {
             let valid = (size - blk * BLOCK).min(BLOCK);
-            fast_block(s, sq, c, base, blk, valid, &mut fast);
+            fast_block(s, sq, q2, c, base, blk, valid, &mut fast);
             let distk = kth(heap, k);
             for j in 0..valid {
                 if fast[j] < distk {
                     let local = blk * BLOCK + j;
-                    let d = accurate(s, sq, c, base, local);
+                    let d = accurate(s, sq, q2, c, base, local);
                     push(heap, k, d, self.vector_indices[base + local] as usize);
                 }
             }
@@ -814,15 +1061,15 @@ where
     /// ### Params
     ///
     /// * `c` - Cluster
-    /// * `sq` - Query state per segment for this cluster
-    /// * `bounds` - Variance-only bound per segment
+    /// * `sq` - Query state per segment
+    /// * `q2` - `|q - c|^2` per segment
     /// * `k` - Number of neighbours
     /// * `heap` - Max-heap of the best `k` so far
     fn scan_cluster(
         &self,
         c: usize,
         sq: &[SegmentQuery<T>],
-        bounds: &[T],
+        q2: &[T],
         k: usize,
         heap: &mut BinaryHeap<(OrderedFloat<T>, usize)>,
     ) {
@@ -840,21 +1087,27 @@ where
             let valid = (size - blk * BLOCK).min(BLOCK);
             let mut distk = kth(heap, k);
             let lane_min = |cur: &[T; BLOCK]| {
-                cur[..valid]
-                    .iter()
+                cur.iter()
                     .fold(T::infinity(), |m, &x| if x < m { x } else { m })
             };
 
-            // 1. variance-only lower bound
+            // 1. variance-only lower bound. Every lane is computed so the
+            // loops vectorise; lanes past `valid` read padding and are then
+            // held at infinity, which no later stage can lower.
+            let off = base + blk * BLOCK;
             cur.fill(T::zero());
             for (s, seg) in self.segments.iter().enumerate() {
-                for j in 0..valid {
-                    let nrm = seg.norms[base + blk * BLOCK + j];
-                    let d = nrm * nrm + sq[s].q2 - two * bounds[s];
-                    cd[s][j] = d.max(T::zero());
-                    cur[j] += cd[s][j];
+                let shift = q2[s] - two * sq[s].bound;
+                for ((c, d), &nrm) in cur
+                    .iter_mut()
+                    .zip(cd[s].iter_mut())
+                    .zip(&seg.norms[off..off + BLOCK])
+                {
+                    *d = (nrm * nrm + shift).max(T::zero());
+                    *c += *d;
                 }
             }
+            cur[valid..].fill(T::infinity());
             if lane_min(&cur) > distk {
                 continue;
             }
@@ -865,11 +1118,11 @@ where
                 if seg.seg.bits == 0 {
                     continue;
                 }
-                fast_block(seg, &sq[s], c, base, blk, valid, &mut fast);
-                for j in 0..valid {
-                    cur[j] += fast[j] - cd[s][j];
+                fast_block(seg, &sq[s], q2[s], c, base, blk, valid, &mut fast);
+                for ((c, d), &f) in cur.iter_mut().zip(cd[s].iter_mut()).zip(&fast) {
+                    *c += f - *d;
+                    *d = f;
                 }
-                cd[s][..valid].copy_from_slice(&fast[..valid]);
                 if lane_min(&cur) > distk {
                     alive = false;
                     break;
@@ -887,7 +1140,7 @@ where
                 let local = blk * BLOCK + j;
                 let mut acc = cur[j];
                 for (s, seg) in self.segments.iter().enumerate() {
-                    acc += accurate(seg, &sq[s], c, base, local) - cd[s][j];
+                    acc += accurate(seg, &sq[s], q2[s], c, base, local) - cd[s][j];
                     if acc >= distk {
                         break;
                     }
@@ -1167,7 +1420,7 @@ fn encode_segment<T: AnnSearchFloat>(
     let long_width = seg.bits.saturating_sub(1);
     let long_bytes = long_code_bytes(d, long_width);
     let mut signs = vec![0u8; if seg.bits > 0 { n * sign_bytes } else { 0 }];
-    let mut long_codes = vec![0u8; n * long_bytes];
+    let mut long_codes = vec![0u8; n * long_bytes + LONG_CODE_PAD];
 
     // Residual of CSR position `p`, rotated, in f32 as CAQ wants it.
     let residual = |p: usize, rot: &mut [T], out: &mut [f32]| {
@@ -1185,26 +1438,29 @@ fn encode_segment<T: AnnSearchFloat>(
                   scratch: &mut (Vec<T>, Vec<f32>),
                   sign: &mut [u8],
                   long: Option<&mut [u8]>|
-     -> (T, T) {
+     -> [T; 4] {
         let (rot, res) = scratch;
         residual(p, rot, res);
         let mut caq = caq_encode(res, seg.bits, params.adjust_rounds, params.adjust_eps);
         let top = seg.bits - 1;
+        let cent = &centroids_rot[cluster_of[p] as usize * d..(cluster_of[p] as usize + 1) * d];
+        let (mut cent_sign, mut cent_ip) = (0.0f64, 0.0f64);
         for (dd, c) in caq.codes.iter_mut().enumerate() {
-            sign[dd / 8] |= (((*c >> top) & 1) as u8) << (dd % 8);
+            let m = cent[dd].to_f64().unwrap();
+            let msb = (*c >> top) & 1;
+            cent_sign += if msb == 1 { m } else { -m };
+            cent_ip += ((*c as f64 + 0.5) * caq.delta - 1.0) * m;
+            sign[dd / 8] |= (msb as u8) << (dd % 8);
             *c &= (1u16 << top) - 1;
         }
         if let Some(long) = long {
             pack_long_code(&caq.codes, long_width, long);
         }
-        (
-            T::from_f64(caq.o_l2norm).unwrap(),
-            T::from_f64(caq.fac_rescale).unwrap(),
-        )
+        [caq.o_l2norm, caq.fac_rescale, cent_sign, cent_ip].map(|x| T::from_f64(x).unwrap())
     };
     let init = || (vec![T::zero(); d], vec![0.0f32; d]);
 
-    let (norms, rescale): (Vec<T>, Vec<T>) = if seg.bits == 0 {
+    let factors: Vec<[T; 4]> = if seg.bits == 0 {
         let norms = (0..n)
             .into_par_iter()
             .map_init(init, |(rot, res), p| {
@@ -1212,26 +1468,38 @@ fn encode_segment<T: AnnSearchFloat>(
                 let sq: f64 = res.iter().map(|&x| x as f64 * x as f64).sum();
                 T::from_f64(sq.sqrt()).unwrap()
             })
-            .collect();
-        (norms, Vec::new())
+            .collect::<Vec<T>>();
+        norms
+            .into_iter()
+            .map(|x| [x, T::zero(), T::zero(), T::zero()])
+            .collect()
     } else if long_bytes > 0 {
         // Zipped only when non-empty: `par_chunks_mut` on an empty buffer
         // yields no chunks and would silently skip every vector.
         signs
             .par_chunks_mut(sign_bytes)
-            .zip(long_codes.par_chunks_mut(long_bytes))
+            .zip(long_codes[..n * long_bytes].par_chunks_mut(long_bytes))
             .enumerate()
             .map_init(init, |scratch, (p, (sign, long))| {
                 encode(p, scratch, sign, Some(long))
             })
-            .unzip()
+            .collect()
     } else {
         signs
             .par_chunks_mut(sign_bytes)
             .enumerate()
             .map_init(init, |scratch, (p, sign)| encode(p, scratch, sign, None))
-            .unzip()
+            .collect()
     };
+    let column = |j: usize| -> Vec<T> {
+        if j > 0 && seg.bits == 0 {
+            Vec::new()
+        } else {
+            factors.iter().map(|f| f[j]).collect()
+        }
+    };
+    let (mut norms, rescale, cent_sign, cent_ip) = (column(0), column(1), column(2), column(3));
+    norms.resize(n + BLOCK, T::zero());
 
     let blocked = if seg.bits > 0 {
         (0..nlist)
@@ -1256,42 +1524,50 @@ fn encode_segment<T: AnnSearchFloat>(
         blocked,
         norms,
         rescale,
+        cent_sign,
+        cent_ip,
         long_codes,
         long_bytes,
     }
 }
 
-/// Query state of one segment against one cluster.
+/// Query state of one segment.
 ///
 /// ### Params
 ///
 /// * `s` - The segment
-/// * `q_rot` - Rotated query segment
-/// * `c` - Cluster
+/// * `q_pca` - Query in PCA coordinates, `padded_dim` long
+/// * `q_rot` - The segment of `q_pca`, rotated
+/// * `variance` - Per-dimension variance in PCA space
+/// * `var_bound_m` - Width of the variance-only bound
 ///
 /// ### Returns
 ///
 /// The state, or an error from the table builder
 fn segment_query<T: AnnSearchFloat>(
     s: &SegmentStore<T>,
+    q_pca: &[T],
     q_rot: &[T],
-    c: usize,
+    variance: &[T],
+    var_bound_m: T,
 ) -> Result<SegmentQuery<T>, AnnSearchErrors> {
-    let d = s.seg.dim;
-    let cent = &s.centroids_rot[c * d..(c + 1) * d];
-    let resid: Vec<T> = q_rot.iter().zip(cent).map(|(&q, &m)| q - m).collect();
-    let q2 = resid.iter().fold(T::zero(), |a, &x| a + x * x);
-    let sum = resid.iter().fold(T::zero(), |a, &x| a + x);
+    let range = s.seg.start..s.seg.start + s.seg.dim;
+    // The reference takes the bound on the PCA query, not its residual.
+    let vars = q_pca[range.clone()]
+        .iter()
+        .zip(&variance[range.clone()])
+        .fold(T::zero(), |a, (&x, &v)| a + v * x * x);
+    let q_rot = q_rot.to_vec();
+    let sum = q_rot.iter().fold(T::zero(), |a, &x| a + x);
     let (lut, sign_sums) = if s.seg.bits > 0 {
-        (Some(build_sign_lut(&resid)?), build_sign_sums(&resid))
+        (Some(build_sign_lut(&q_rot)?), build_sign_sums(&q_rot))
     } else {
         (None, Vec::new())
     };
     Ok(SegmentQuery {
-        resid,
-        q2,
+        q_rot,
         sum,
-        qnorm: q2.sqrt(),
+        bound: var_bound_m * vars.sqrt(),
         lut,
         sign_sums,
     })
@@ -1306,16 +1582,19 @@ fn segment_query<T: AnnSearchFloat>(
 /// ### Params
 ///
 /// * `s` - The segment, `bits > 0`
-/// * `sq` - Its query state for the cluster
+/// * `sq` - Its query state
+/// * `q2` - `|q - c|^2` over the segment
 /// * `c` - Cluster
 /// * `base` - CSR offset of the cluster
 /// * `blk` - Block within the cluster
 /// * `valid` - Lanes holding a vector
 /// * `out` - Per-lane estimates
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn fast_block<T: AnnSearchFloat>(
     s: &SegmentStore<T>,
     sq: &SegmentQuery<T>,
+    q2: T,
     c: usize,
     base: usize,
     blk: usize,
@@ -1329,12 +1608,14 @@ fn fast_block<T: AnnSearchFloat>(
         .expect("one-bit table exists above zero bits");
     score_sign_block(lut, &s.blocked[c].data, blk, &mut lanes);
     let scale = T::from_f64(4.0 / ONE_BIT_IP_O_OA / (s.seg.dim as f64).sqrt()).unwrap();
-    let margin = T::from_f64(ONE_BIT_BOUND).unwrap() * sq.qnorm;
+    let margin = T::from_f64(ONE_BIT_BOUND).unwrap() * q2.sqrt();
     let half = T::from_f64(0.5).unwrap();
     for j in 0..valid {
-        let nrm = s.norms[base + blk * BLOCK + j];
-        let ip2 = scale * nrm * (half * T::from_f32(lanes[j]).unwrap() + margin);
-        out[j] = (nrm * nrm + sq.q2 - ip2).max(T::zero());
+        let p = base + blk * BLOCK + j;
+        let nrm = s.norms[p];
+        let signed = T::from_f32(lanes[j]).unwrap() - s.cent_sign[p];
+        let ip2 = scale * nrm * (half * signed + margin);
+        out[j] = (nrm * nrm + q2 - ip2).max(T::zero());
     }
 }
 
@@ -1349,7 +1630,8 @@ fn fast_block<T: AnnSearchFloat>(
 /// ### Params
 ///
 /// * `s` - The segment
-/// * `sq` - Its query state for the cluster
+/// * `sq` - Its query state
+/// * `q2` - `|q - c|^2` over the segment
 /// * `c` - Cluster
 /// * `base` - CSR offset of the cluster
 /// * `local` - Position within the cluster
@@ -1361,6 +1643,7 @@ fn fast_block<T: AnnSearchFloat>(
 fn accurate<T: AnnSearchFloat>(
     s: &SegmentStore<T>,
     sq: &SegmentQuery<T>,
+    q2: T,
     c: usize,
     base: usize,
     local: usize,
@@ -1368,19 +1651,20 @@ fn accurate<T: AnnSearchFloat>(
     let p = base + local;
     let nrm = s.norms[p];
     if s.seg.bits == 0 {
-        return nrm * nrm + sq.q2;
+        return nrm * nrm + q2;
     }
     let two = T::one() + T::one();
     let delta = two / T::from_u32(1u32 << s.seg.bits).unwrap();
     let ip_b = blocked_sign_ip(&sq.sign_sums, &s.blocked[c].data, s.sign_bytes(), local);
     let ip_low = if s.long_bytes > 0 {
-        let code = &s.long_codes[p * s.long_bytes..(p + 1) * s.long_bytes];
-        long_inner_product(&sq.resid, code, s.seg.bits - 1)
+        let code = &s.long_codes[p * s.long_bytes..];
+        long_inner_product(&sq.q_rot, code, s.seg.bits - 1)
     } else {
         T::zero()
     };
-    let ip = s.rescale[p] * (ip_b + delta * ip_low + (delta / two - T::one()) * sq.sum);
-    nrm * nrm + sq.q2 - two * ip
+    let ip_q = ip_b + delta * ip_low + (delta / two - T::one()) * sq.sum;
+    let ip = s.rescale[p] * (ip_q - s.cent_ip[p]);
+    nrm * nrm + q2 - two * ip
 }
 
 /// Current `k`-th best estimate, infinity while the heap is short.
@@ -1595,6 +1879,49 @@ mod tests {
         )
         .unwrap();
         assert!(recall(&index, &data, dim, 10, 8, Some(10)) > 0.98);
+    }
+
+    /// GEMM against per-row dot products can flip near ties, so the batch
+    /// path is held to near-identical neighbours, not bit equality.
+    #[test]
+    fn test_batch_path_matches_single_queries() {
+        let (n, dim) = (2_000, 128);
+        let data = decaying_data(n, dim, 6);
+        let dir = tempfile::tempdir().unwrap();
+        for metric in [Dist::SquaredEuclidean, Dist::Cosine] {
+            let index = IvfIndexSaq::build_with_vector_store(
+                (&data[..], n, dim),
+                metric,
+                Some(16),
+                None,
+                SaqParams::new(4.0, true),
+                42,
+                Verbosity::Quiet,
+                dir.path(),
+                StoreEncoding::Full,
+            )
+            .unwrap();
+            let queries = &data[..300 * dim];
+            for rerank in [None, Some(10)] {
+                let (batch, _) = index
+                    .query_batch(queries, dim, 10, Some(4), rerank, false, Verbosity::Quiet)
+                    .unwrap();
+                let mut same = 0;
+                for (q, b) in queries.chunks_exact(dim).zip(&batch) {
+                    let single = match rerank {
+                        Some(f) => index.query_reranking(q, 10, Some(4), f),
+                        None => index.query(q, 10, Some(4)),
+                    }
+                    .unwrap()
+                    .0;
+                    same += single.iter().filter(|i| b.contains(i)).count();
+                }
+                assert!(
+                    same as f64 / 3_000.0 > 0.99,
+                    "{metric:?} {rerank:?}: {same}"
+                );
+            }
+        }
     }
 
     #[test]
