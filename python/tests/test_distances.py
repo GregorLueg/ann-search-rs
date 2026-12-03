@@ -19,7 +19,12 @@ import ann_search as ann
 # than failing gracefully.
 GPU_INDICES = [
     getattr(ann, name, None)
-    for name in ("ExhaustiveGpuIndex", "IvfGpuIndex", "CagraGpuIndex")
+    for name in (
+        "ExhaustiveGpuIndex",
+        "IvfGpuIndex",
+        "CagraGpuIndex",
+        "PipnnGpuIndex",
+    )
 ]
 GPU_INDICES = [c for c in GPU_INDICES if c is not None]
 

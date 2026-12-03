@@ -114,6 +114,7 @@ if hasattr(_ann_search, "ExhaustiveGpu"):  # pragma: no cover - build-dependent
         CagraGpuIndex,
         ExhaustiveGpuIndex,
         IvfGpuIndex,
+        PipnnGpuIndex,
         knn_graph_nndescent_gpu,
     )
 
@@ -121,6 +122,7 @@ if hasattr(_ann_search, "ExhaustiveGpu"):  # pragma: no cover - build-dependent
         "CagraGpuIndex",
         "ExhaustiveGpuIndex",
         "IvfGpuIndex",
+        "PipnnGpuIndex",
         "knn_graph_nndescent_gpu",
     ]
 
@@ -130,6 +132,7 @@ if hasattr(_ann_search, "ExhaustiveMlx"):  # pragma: no cover - build-dependent
         CagraMlxIndex,
         ExhaustiveMlxIndex,
         IvfMlxIndex,
+        PipnnMlxIndex,
         knn_graph_nndescent_mlx,
     )
 
@@ -137,5 +140,6 @@ if hasattr(_ann_search, "ExhaustiveMlx"):  # pragma: no cover - build-dependent
         "CagraMlxIndex",
         "ExhaustiveMlxIndex",
         "IvfMlxIndex",
+        "PipnnMlxIndex",
         "knn_graph_nndescent_mlx",
     ]

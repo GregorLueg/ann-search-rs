@@ -21,6 +21,7 @@ not follow `ann_search.set_num_threads`.
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -195,6 +196,11 @@ class CagraMlxIndex(ExtractKnnMixin, _BaseMlxIndex):
         max_beam_iters: Iteration cap on the beam search. Search-time.
         n_entry_points: Entry points per query. Search-time.
         expand_per_iter: Beam entries expanded per iteration. Search-time.
+        half_vectors: Walk the beam on an fp16 copy of the vectors and rescore
+            its head in float32, so returned distances stay exact. ``True`` or
+            ``False`` forces it; ``None`` makes the copy on the first query only
+            if it keeps the device under 80% of its memory budget. The copy
+            costs half the vector bytes again on the device. Search-time.
         seed: Fixes the seed graph and the sampling.
         verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Prints to the
             process stdout, not ``sys.stdout``.
@@ -206,6 +212,8 @@ class CagraMlxIndex(ExtractKnnMixin, _BaseMlxIndex):
         3 * beam_width``). Set any one and the rest fall back to flat
         constants: 16, 48, 8 entry points and 3 expansions. If you touch one,
         set `beam_width` too.
+        `half_vectors` sits outside that rule: set alone, it keeps the
+        ``k``-sized beam.
     """
 
     _HANDLE = _core.CagraMlx
@@ -214,6 +222,7 @@ class CagraMlxIndex(ExtractKnnMixin, _BaseMlxIndex):
         "max_beam_iters",
         "n_entry_points",
         "expand_per_iter",
+        "half_vectors",
     )
 
     @beartype
@@ -232,6 +241,7 @@ class CagraMlxIndex(ExtractKnnMixin, _BaseMlxIndex):
         max_beam_iters: int | None = None,
         n_entry_points: int | None = None,
         expand_per_iter: int | None = None,
+        half_vectors: bool | None = None,
         seed: int = 42,
         verbose: int = 0,
     ) -> None:
@@ -248,6 +258,7 @@ class CagraMlxIndex(ExtractKnnMixin, _BaseMlxIndex):
         self.max_beam_iters = max_beam_iters
         self.n_entry_points = n_entry_points
         self.expand_per_iter = expand_per_iter
+        self.half_vectors = half_vectors
         self.seed = seed
         self.verbose = verbose
 
@@ -262,6 +273,118 @@ class CagraMlxIndex(ExtractKnnMixin, _BaseMlxIndex):
             delta=self.delta,
             rho=self.rho,
             refine_knn=self.refine_knn,
+            seed=self.seed,
+            verbose=self.verbose,
+        )
+
+
+class PipnnMlxIndex(_BaseMlxIndex):
+    """PiPNN graph built on the CPU, beam-searched on MLX.
+
+    The build is the CPU `PipnnIndex` build; the vectors and graph then go to
+    the device and stay there. Thread affine like every MLX index: build and
+    query on the same thread.
+
+    The graph and its build parameters are those of `PipnnIndex`; the search
+    is the CAGRA beam, with the same four all-or-nothing knobs and
+    `half_vectors`. No `extract_knn`: PiPNN keeps no kNN graph, only the
+    pruned navigational one.
+
+    Args:
+        n_neighbors: Neighbours per query, and the default ``k`` for
+            `kneighbors`.
+        metric: ``"euclidean"``/``"l2"``, ``"sqeuclidean"`` or ``"cosine"``.
+        r: Maximum out-degree. The memory knob.
+        alpha: RobustPrune slack on squared distances.
+        leaf_k: Nearest in-leaf neighbours each point sends, both ways. The
+            main build-quality knob.
+        c_max: Largest leaf.
+        c_min: Partition children smaller than this are merged.
+        l_max: Candidate reservoir slots per node, at most 255.
+        fanout: Leaders each point joins at each recursion depth.
+        replicas: Independent partitions streamed into the same reservoirs.
+        random_links: Random candidates added to each node's final prune.
+        beam_width: Beam width at query time, the recall knob. Search-time.
+        max_beam_iters: Iteration cap on the beam search. Search-time.
+        n_entry_points: Entry points per query. Search-time.
+        expand_per_iter: Beam entries expanded per iteration. Search-time.
+        half_vectors: Walk the beam on an fp16 copy of the vectors and rescore
+            its head in float32, so returned distances stay exact. ``True`` or
+            ``False`` forces it; ``None`` makes the copy on the first query only
+            if it keeps the device under 80% of its memory budget. Search-time.
+        seed: Fixes the partition and so the graph.
+        verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Prints to the
+            process stdout, not ``sys.stdout``.
+
+    Note:
+        The beam knobs follow the `CagraGpuIndex` rule: leave all four
+        ``None`` and the beam is sized from ``k``; set any one and the rest
+        fall back to flat constants. If you touch one, set `beam_width` too.
+    """
+
+    _HANDLE = _core.PipnnMlx
+    _SEARCH_KNOBS: ClassVar[tuple[str, ...]] = (
+        "beam_width",
+        "max_beam_iters",
+        "n_entry_points",
+        "expand_per_iter",
+        "half_vectors",
+    )
+
+    @beartype
+    def __init__(
+        self,
+        n_neighbors: int = 15,
+        metric: str = "euclidean",
+        r: int = 32,
+        alpha: float = 1.2,
+        leaf_k: int = 3,
+        c_max: int = 512,
+        c_min: int = 128,
+        l_max: int = 64,
+        fanout: Sequence[int] = (8, 2),
+        replicas: int = 1,
+        random_links: int = 4,
+        beam_width: int | None = None,
+        max_beam_iters: int | None = None,
+        n_entry_points: int | None = None,
+        expand_per_iter: int | None = None,
+        half_vectors: bool | None = None,
+        seed: int = 42,
+        verbose: int = 0,
+    ) -> None:
+        self.n_neighbors = n_neighbors
+        self.metric = metric
+        self.r = r
+        self.alpha = alpha
+        self.leaf_k = leaf_k
+        self.c_max = c_max
+        self.c_min = c_min
+        self.l_max = l_max
+        self.fanout = fanout
+        self.replicas = replicas
+        self.random_links = random_links
+        self.beam_width = beam_width
+        self.max_beam_iters = max_beam_iters
+        self.n_entry_points = n_entry_points
+        self.expand_per_iter = expand_per_iter
+        self.half_vectors = half_vectors
+        self.seed = seed
+        self.verbose = verbose
+
+    def _build(self, x: np.ndarray) -> Any:
+        return _core.PipnnMlx.build(
+            x,
+            metric=self._core_metric,
+            r=self.r,
+            alpha=self.alpha,
+            leaf_k=self.leaf_k,
+            c_max=self.c_max,
+            c_min=self.c_min,
+            l_max=self.l_max,
+            fanout=list(self.fanout),
+            replicas=self.replicas,
+            random_links=self.random_links,
             seed=self.seed,
             verbose=self.verbose,
         )

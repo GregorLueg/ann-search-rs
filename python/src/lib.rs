@@ -95,6 +95,8 @@ mod cagra_gpu;
 mod exhaustive_gpu;
 #[cfg(feature = "gpu")]
 mod ivf_gpu;
+#[cfg(feature = "gpu")]
+mod pipnn_gpu;
 
 /////////////////
 // MLX indices //
@@ -109,6 +111,8 @@ mod cagra_mlx;
 mod exhaustive_mlx;
 #[cfg(mlx_available)]
 mod ivf_mlx;
+#[cfg(mlx_available)]
+mod pipnn_mlx;
 
 ////////////
 // Module //
@@ -183,6 +187,7 @@ fn _ann_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<cagra_gpu::PyCagraGpu>()?;
         m.add_class::<exhaustive_gpu::PyExhaustiveGpu>()?;
         m.add_class::<ivf_gpu::PyIvfGpu>()?;
+        m.add_class::<pipnn_gpu::PyPipnnGpu>()?;
         m.add_function(wrap_pyfunction!(knn_graph::knn_graph_nndescent_gpu, m)?)?;
     }
 
@@ -191,6 +196,7 @@ fn _ann_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<cagra_mlx::PyCagraMlx>()?;
         m.add_class::<exhaustive_mlx::PyExhaustiveMlx>()?;
         m.add_class::<ivf_mlx::PyIvfMlx>()?;
+        m.add_class::<pipnn_mlx::PyPipnnMlx>()?;
         m.add_function(wrap_pyfunction!(knn_graph::knn_graph_nndescent_mlx, m)?)?;
     }
 

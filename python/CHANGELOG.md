@@ -3,6 +3,19 @@
 Changes to the `ann-search` Python package. The Rust crate it wraps,
 `ann-search-rs`, has its own changelog at [`../CHANGELOG.md`](../CHANGELOG.md).
 
+## 0.8.0
+
+Requires `ann-search-rs` 0.14.0
+
+- New `PipnnGpuIndex` and `PipnnMlxIndex`: the PiPNN graph built on the CPU,
+  searched with the CAGRA beam on the device.
+- New `half_vectors` search knob on `CagraGpuIndex`, `CagraMlxIndex` and both
+  PiPNN device indices: the beam walks an fp16 copy of the vectors and rescores
+  in float32. The default `None` turns it on when the copy fits in 80% of the
+  device memory budget, so results can differ at the same seed.
+- Faster CAGRA search on wgpu and MLX from `ann-search-rs` 0.14.0. Results can
+  differ at the same seed.
+
 ## 0.7.2
 
 Requires `ann-search-rs` 0.13.2
