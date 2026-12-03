@@ -314,6 +314,44 @@ def pynndescent_nndescent(train: np.ndarray, threads: int, metric: str) -> Built
     return query, EPSILON_GRID
 
 
+#########
+# glass #
+#########
+
+
+@beartype
+def glass_hnsw_sq8(train: np.ndarray, threads: int, metric: str) -> Built:
+    """zilliztech glass HNSW on uniform 8-bit codes, built and searched as SQ8U.
+
+    SQ8U (one range for every dimension) matches faiss's `QT_8bit_uniform` and
+    the crate's `HnswSq8uIndex`; no refine step. `optimize()` tunes glass's
+    prefetch depth on sampled base points and counts towards the build.
+
+    Not on PyPI for macOS: build it with `glass_macos.py`. On ARM it runs its
+    NEON kernels, not the AVX-512 ones it is tuned for.
+    """
+    import glass
+
+    glass.set_num_threads(threads)
+    data = faiss_prep(train, metric)
+    glass_metric = "L2" if metric == "euclidean" else "IP"
+    index = glass.Index(
+        index_type="HNSW", metric=glass_metric, quant="SQ8U", R=2 * HNSW_M, L=HNSW_EFC
+    )
+    graph = index.build(data)
+    searcher = glass.Searcher(
+        graph=graph, data=data, metric=glass_metric, quantizer="SQ8U"
+    )
+    searcher.optimize()
+
+    @beartype
+    def query(x: np.ndarray, ef: int | float | None) -> np.ndarray:
+        searcher.set_ef(max(int(ef), K))
+        return searcher.batch_search(faiss_prep(x, metric), K, num_threads=threads)[0]
+
+    return query, EF_GRID
+
+
 ############
 # Registry #
 ############
@@ -364,6 +402,7 @@ METHODS: dict[str, Callable[[np.ndarray, int, str], Built]] = {
     "faiss:hnsw": faiss_hnsw,
     "usearch:hnsw": usearch_hnsw,
     "faiss_sq8:hnsw": faiss_hnsw_sq8,
+    "glass_sq8:hnsw": glass_hnsw_sq8,
     "annoy:annoy": annoy_annoy,
     "faiss:ivf": faiss_ivf,
     "pynndescent:nndescent": pynndescent_nndescent,
