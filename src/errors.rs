@@ -154,6 +154,18 @@ pub enum AnnSearchErrors {
         max: usize,
     },
 
+    /// An SAQ parameter outside its permitted range
+    #[cfg(feature = "binary")]
+    #[error("Invalid SAQ parameter '{name}' ({value}): {reason}.")]
+    InvalidSaqParam {
+        /// Name of the parameter
+        name: &'static str,
+        /// Value supplied
+        value: f64,
+        /// What the value must satisfy
+        reason: &'static str,
+    },
+
     /// Asymmetric queries are only supported with sign-based binarisation
     #[cfg(feature = "binary")]
     #[error("Only sign-based binarisation is supported for asymmetric queries")]

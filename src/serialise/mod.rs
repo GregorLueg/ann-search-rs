@@ -794,6 +794,7 @@ mod tests {
         use crate::binary::exhaustive_tq::*;
         use crate::binary::ivf_binary::*;
         use crate::binary::ivf_rabitq::*;
+        use crate::binary::ivf_saq::*;
         use crate::binary::ivf_tq::*;
         use crate::binary::qg::*;
         use crate::binary::vec_store::{VectorStore, VECTORS_FILE};
@@ -932,6 +933,33 @@ mod tests {
             |m| build_qg_index(m, 32, 64, None, 1.2, 1.2, "euclidean", 1, Verbosity::Quiet)
                 .unwrap(),
             |i, q| unwrap_knn(query_qg_index(q, i, K, 64, true, Verbosity::Quiet))
+        );
+
+        round_trip!(
+            test_round_trip_ivf_saq,
+            IvfIndexSaq<f32>,
+            |m| build_ivf_index_saq(
+                m,
+                Some(NLIST),
+                None,
+                None,
+                "euclidean",
+                1,
+                false,
+                NO_PATH,
+                StoreEncoding::Full,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_ivf_index_saq(
+                q,
+                i,
+                K,
+                Some(NLIST),
+                None,
+                true,
+                Verbosity::Quiet
+            ))
         );
 
         round_trip!(
@@ -1245,6 +1273,33 @@ mod tests {
                 K,
                 Some(NLIST),
                 true,
+                Some(RERANK_FACTOR),
+                true,
+                Verbosity::Quiet
+            ))
+        );
+
+        store_round_trip!(
+            test_store_round_trip_ivf_saq,
+            IvfIndexSaq<f32>,
+            |m, p| build_ivf_index_saq(
+                m,
+                Some(NLIST),
+                None,
+                None,
+                "euclidean",
+                1,
+                true,
+                Some(p),
+                StoreEncoding::Full,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_ivf_index_saq(
+                q,
+                i,
+                K,
+                Some(NLIST),
                 Some(RERANK_FACTOR),
                 true,
                 Verbosity::Quiet
@@ -2047,7 +2102,7 @@ mod tests {
         {
             use crate::binary::{
                 exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_tq::*, ivf_binary::*,
-                ivf_rabitq::*, ivf_tq::*, qg::*,
+                ivf_rabitq::*, ivf_saq::*, ivf_tq::*, qg::*,
             };
 
             kinds.extend([
@@ -2056,6 +2111,7 @@ mod tests {
                 <IvfIndexBinary<f32> as IndexIo>::KIND,
                 <ExhaustiveIndexRaBitQ<f32> as IndexIo>::KIND,
                 <IvfIndexRaBitQ<f32> as IndexIo>::KIND,
+                <IvfIndexSaq<f32> as IndexIo>::KIND,
                 <TurboQuantExhaustive<f32> as IndexIo>::KIND,
                 <IvfTurboQuant<f32> as IndexIo>::KIND,
             ]);

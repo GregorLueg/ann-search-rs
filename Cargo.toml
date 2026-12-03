@@ -299,6 +299,11 @@ name = "profile_pq_query"
 path = "benches/profile_pq_query.rs"
 required-features = ["quantised"]
 
+[[example]]
+name = "bench_saq"
+path = "benches/bench_saq.rs"
+required-features = ["binary"]
+
 ##################
 # Other examples #
 ##################

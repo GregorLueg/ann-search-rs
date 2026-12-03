@@ -224,7 +224,7 @@ where
 ///
 /// All row indices when `n <= MAX_SAMPLES_PCA`, otherwise a random subset of
 /// that size.
-fn training_sample_indices(n: usize, seed: usize) -> Vec<usize> {
+pub(crate) fn training_sample_indices(n: usize, seed: usize) -> Vec<usize> {
     if n <= MAX_SAMPLES_PCA {
         return (0..n).collect();
     }
@@ -248,7 +248,7 @@ fn training_sample_indices(n: usize, seed: usize) -> Vec<usize> {
 /// ### Returns
 ///
 /// The mean of each feature, length `dim`.
-fn feature_mean<T>(data: &[T], dim: usize, sample_indices: &[usize]) -> Vec<T>
+pub(crate) fn feature_mean<T>(data: &[T], dim: usize, sample_indices: &[usize]) -> Vec<T>
 where
     T: AnnSearchFloat,
 {
@@ -300,7 +300,7 @@ where
 /// ### Returns
 ///
 /// The `dim x dim` symmetric product of the centred rows.
-fn gram_matrix<T>(data: &[T], mean: &[T], dim: usize) -> Mat<f64>
+pub(crate) fn gram_matrix<T>(data: &[T], mean: &[T], dim: usize) -> Mat<f64>
 where
     T: AnnSearchFloat,
 {

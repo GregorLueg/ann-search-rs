@@ -88,7 +88,7 @@ use crate::binary::rabitq::codec::HnswRaBitQIndex;
 #[cfg(feature = "binary")]
 use crate::binary::{
     exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_tq::*, ivf_binary::*, ivf_rabitq::*,
-    ivf_tq::*, qg::*, rabitq::rotator::RotatorKind,
+    ivf_saq::*, ivf_tq::*, qg::*, rabitq::rotator::RotatorKind,
 };
 #[cfg(feature = "gpu")]
 use crate::gpu::{exhaustive_gpu::*, ivf_gpu::*, pipnn_gpu::PipnnIndexGpu};
@@ -5495,6 +5495,154 @@ where
 /// Tuple of (indices, optional distances)
 pub fn query_ivf_index_rabitq_self<T>(
     index: &IvfIndexRaBitQ<T>,
+    k: usize,
+    nprobe: Option<usize>,
+    rerank_factor: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + Pod,
+{
+    index.generate_knn(k, nprobe, rerank_factor, return_dist, verbosity)
+}
+
+/////////////
+// IVF-SAQ //
+/////////////
+
+#[cfg(feature = "binary")]
+/// Build an IVF-SAQ index
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `nlist` - Number of IVF cells (None for sqrt(n))
+/// * `k_means_params` - Optional k-means training parameters, see
+///   [KMeansTrainingParams]
+/// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
+///   defaults.
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `seed` - Random seed
+/// * `save_store` - Whether to save a vector store for reranking
+/// * `save_path` - Path to save vector store files (required if save_store is
+///   true)
+/// * `store_encoding` - Precision the store keeps the rows at. Ignored
+///   without `save_store`.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The initialised `IvfIndexSaq`
+#[allow(clippy::too_many_arguments)]
+pub fn build_ivf_index_saq<T>(
+    mat: impl AnnMatrix<T>,
+    nlist: Option<usize>,
+    k_means_params: Option<KMeansTrainingParams>,
+    saq_params: Option<SaqParams>,
+    dist_metric: &str,
+    seed: usize,
+    save_store: bool,
+    save_path: Option<impl AsRef<Path>>,
+    store_encoding: StoreEncoding,
+    verbosity: Verbosity,
+) -> Result<IvfIndexSaq<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + Pod,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    let params = saq_params.unwrap_or_default();
+
+    if save_store {
+        let path = save_path.expect("save_path required when save_store is true");
+        IvfIndexSaq::build_with_vector_store(
+            mat,
+            metric,
+            nlist,
+            k_means_params,
+            params,
+            seed,
+            verbosity,
+            path,
+            store_encoding,
+        )
+    } else {
+        IvfIndexSaq::build(mat, metric, nlist, k_means_params, params, seed, verbosity)
+    }
+}
+
+#[cfg(feature = "binary")]
+/// Helper function to query a given IVF-SAQ index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
+///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `index` - The IVF-SAQ index
+/// * `k` - Number of neighbours to return
+/// * `nprobe` - Number of IVF cells to probe (None for sqrt(nlist))
+/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
+///   distances (requires a vector store; 10 is a sensible start). `None`
+///   returns the SAQ estimates.
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+#[allow(clippy::too_many_arguments)]
+pub fn query_ivf_index_saq<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &IvfIndexSaq<T>,
+    k: usize,
+    nprobe: Option<usize>,
+    rerank_factor: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + Pod,
+{
+    let (queries, nq, dim) = query_mat.into_row_major();
+    query_parallel("IVF-SAQ index", nq, return_dist, verbosity, |i| {
+        let q = &queries[i * dim..(i + 1) * dim];
+        match rerank_factor {
+            Some(f) => index.query_reranking(q, k, nprobe, f),
+            None => index.query(q, k, nprobe),
+        }
+    })
+}
+
+#[cfg(feature = "binary")]
+/// Query an IVF-SAQ index against itself
+///
+/// Generates a full kNN graph based on the internal data. Requires the vector
+/// store (use save_store=true when building).
+///
+/// ### Params
+///
+/// * `index` - Reference to built index
+/// * `k` - Number of neighbours
+/// * `nprobe` - Number of IVF cells to probe (None for sqrt(nlist))
+/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
+///   distances, `None` returns the SAQ estimates
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_ivf_index_saq_self<T>(
+    index: &IvfIndexSaq<T>,
     k: usize,
     nprobe: Option<usize>,
     rerank_factor: Option<usize>,
