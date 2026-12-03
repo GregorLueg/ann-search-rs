@@ -53,6 +53,7 @@ fn cagra_params(
         max_beam_iters,
         n_entry_points,
         expand_per_iter,
+        None,
     ))
 }
 
