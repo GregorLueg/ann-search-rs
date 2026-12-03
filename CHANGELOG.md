@@ -10,6 +10,10 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 - `CagraGpuSearchParams::new()` and `CagraMlxSearchParams::new()` take a fifth
   argument, `half_vectors`. `cagra_search_batch_gpu()` gains `vectors_half` and
   `routed` arguments.
+- `query_nndescent_index()` and `query_nndescent_self()` take `epsilon:
+  Option<T>` in place of `ef_search`. The query walk is bounded by the kth
+  distance relaxed by `epsilon` and seeds from a single tree leaf. Results
+  differ at the same seed.
 
 **Features**
 
@@ -23,6 +27,15 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   the same seed.
 - Faster CAGRA search on wgpu (plane-wide kernel, query routing on the device)
   and on MLX at dimensions 68 to 256. Results can differ at the same seed.
+- The NN-Descent index stores its rows in tree-leaf order, so its build and
+  queries are faster. Results can differ at the same seed.
+- Faster graph queries: the NN-Descent, HNSW-SQ8U, Vamana, NSG and
+  RNN-Descent walks prefetch each node's unvisited neighbours before scoring
+  them, and the float walks score them four at a time. HNSW-SQ8U results are
+  unchanged; the batched float kernels can round differently, so the others
+  can differ at the same seed.
+- Faster HNSW-SQ8U build, via the same prefetch in the construction walk.
+  Results are unchanged.
 
 ## 0.13.2
 
