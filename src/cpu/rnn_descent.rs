@@ -516,16 +516,6 @@ where
             Dist::Manhattan => T::manhattan_simd(a, b),
         }
     }
-
-    /// Distance from external query to an indexed point.
-    #[inline(always)]
-    fn compute_query_distance(&self, query: &[T], idx: usize, query_norm: T) -> T {
-        match self.metric {
-            Dist::SquaredEuclidean => self.euclidean_distance_to_query(idx, query),
-            Dist::Cosine => self.cosine_distance_to_query(idx, query, query_norm),
-            Dist::Manhattan => self.manhattan_distance_to_query(idx, query),
-        }
-    }
 }
 
 ///////////
@@ -1060,14 +1050,21 @@ where
             // `threshold()` is infinity until the heap fills, so the "or the
             // result set is not yet full" arm of both tests below is implicit.
             let mut furthest = state.results.threshold();
+            let mut pending: Vec<usize> = Vec::with_capacity(k_hop);
+            let mut dists: Vec<T> = Vec::with_capacity(k_hop);
 
             while let Some(Reverse((current_dist, current_id))) = state.candidates.pop() {
                 if current_dist.0 > furthest {
                     break;
                 }
 
-                let neighbours = self.get_neighbours_slot(current_id);
-                for &pid in neighbours.iter().take(k_hop) {
+                // Gather, prefetch, then score in fours: same nodes, same
+                // order, with their row loads overlapping.
+                if let Some(Reverse((_, next))) = state.candidates.peek() {
+                    prefetch_read(self.get_neighbours_slot(*next).as_ptr());
+                }
+                pending.clear();
+                for &pid in self.get_neighbours_slot(current_id).iter().take(k_hop) {
                     if pid as usize == SENTINEL_PID {
                         break;
                     }
@@ -1076,8 +1073,12 @@ where
                         continue;
                     }
                     state.mark_visited(n_idx);
+                    self.prefetch_row(n_idx);
+                    pending.push(n_idx);
+                }
+                self.query_distances_gathered(query, &pending, query_norm, self.metric, &mut dists);
 
-                    let d = self.compute_query_distance(query, n_idx, query_norm);
+                for (&n_idx, &d) in pending.iter().zip(&dists) {
                     if d < furthest {
                         state.candidates.push(Reverse((OrderedFloat(d), n_idx)));
                         state.results.push(d, n_idx);

@@ -1050,6 +1050,8 @@ where
             state.working_sorted.insert((entry_dist, entry_node), ef);
 
             let mut furthest_dist = entry_dist;
+            let mut pending: Vec<usize> = Vec::with_capacity(self.r);
+            let mut dists: Vec<T> = Vec::with_capacity(self.r);
 
             while let Some(Reverse((current_dist, current_id))) = state.candidates.pop() {
                 // If the closest candidate to explore is further than our worst accepted
@@ -1058,22 +1060,31 @@ where
                     break;
                 }
 
-                let neighbours = self.get_neighbours_flat(current_id);
-
-                for &neighbour in neighbours {
+                // Every unvisited neighbour is scored, so gathering them first
+                // and scoring four at a time changes no result; it puts all
+                // their row loads in flight at once.
+                if let Some(Reverse((_, next))) = state.candidates.peek() {
+                    prefetch_read(self.get_neighbours_flat(*next).as_ptr());
+                }
+                pending.clear();
+                for &neighbour in self.get_neighbours_flat(current_id) {
                     // Sentinels are packed at the end, so break at the first.
                     if neighbour == u32::MAX {
                         break;
                     }
-
                     let n_idx = neighbour as usize;
-
                     if state.is_visited(n_idx) {
                         continue;
                     }
                     state.mark_visited(n_idx);
+                    self.prefetch_row(n_idx);
+                    pending.push(n_idx);
+                }
 
-                    let dist = OrderedFloat(self.compute_query_distance(query, n_idx, query_norm));
+                self.query_distances_gathered(query, &pending, query_norm, self.metric, &mut dists);
+
+                for (&n_idx, &d) in pending.iter().zip(&dists) {
+                    let dist = OrderedFloat(d);
 
                     if dist < furthest_dist || state.working_sorted.len() < ef {
                         state.candidates.push(Reverse((dist, n_idx)));

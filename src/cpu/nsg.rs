@@ -548,27 +548,6 @@ where
         }
     }
 
-    /// Distance between an arbitrary external vector and an indexed point.
-    ///
-    /// ### Params
-    ///
-    /// * `query` - Arbitrary external vector (length must equal `dim`)
-    /// * `idx` - Indexed point
-    /// * `query_norm` - Precomputed L2 norm of `query`. Used only for
-    ///   Cosine, ignored otherwise.
-    ///
-    /// ### Returns
-    ///
-    /// Distance under the index metric.
-    #[inline(always)]
-    fn compute_query_distance(&self, query: &[T], idx: usize, query_norm: T) -> T {
-        match self.metric {
-            Dist::SquaredEuclidean => self.euclidean_distance_to_query(idx, query),
-            Dist::Cosine => self.cosine_distance_to_query(idx, query, query_norm),
-            Dist::Manhattan => self.manhattan_distance_to_query(idx, query),
-        }
-    }
-
     /// Distance from an arbitrary external vector to an indexed point,
     /// using a static distance helper. Kept only for centroid resolution
     /// where the "query" is the centroid (no precomputed norm required for
@@ -1575,12 +1554,22 @@ where
             T::one()
         };
 
+        // Seeds and every expansion score whole gathered lists, so the row
+        // loads go out together instead of one per distance.
+        let mut pending: Vec<usize> = Vec::new();
+        let mut dists: Vec<T> = Vec::new();
+
         for entry_node in seeds {
             if state.is_visited(entry_node) {
                 continue;
             }
             state.mark_visited(entry_node);
-            let d = OrderedFloat(self.compute_query_distance(query, entry_node, query_norm));
+            self.prefetch_row(entry_node);
+            pending.push(entry_node);
+        }
+        self.query_distances_gathered(query, &pending, query_norm, self.metric, &mut dists);
+        for (&entry_node, &d) in pending.iter().zip(&dists) {
+            let d = OrderedFloat(d);
             state.candidates.push(Reverse((d, entry_node)));
             state.working_sorted.insert((d, entry_node), ef);
         }
@@ -1596,8 +1585,11 @@ where
                 break;
             }
 
-            let neighbours = self.get_neighbours_flat(current_id);
-            for &neighbour in neighbours {
+            if let Some(Reverse((_, next))) = state.candidates.peek() {
+                prefetch_read(self.get_neighbours_flat(*next).as_ptr());
+            }
+            pending.clear();
+            for &neighbour in self.get_neighbours_flat(current_id) {
                 if neighbour == u32::MAX {
                     break;
                 }
@@ -1606,8 +1598,13 @@ where
                     continue;
                 }
                 state.mark_visited(n_idx);
+                self.prefetch_row(n_idx);
+                pending.push(n_idx);
+            }
+            self.query_distances_gathered(query, &pending, query_norm, self.metric, &mut dists);
 
-                let d = OrderedFloat(self.compute_query_distance(query, n_idx, query_norm));
+            for (&n_idx, &d) in pending.iter().zip(&dists) {
+                let d = OrderedFloat(d);
 
                 if d < furthest_dist || state.working_sorted.len() < ef {
                     state.candidates.push(Reverse((d, n_idx)));
