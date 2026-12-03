@@ -683,11 +683,23 @@ where
         seed: usize,
         verbosity: Verbosity,
     ) -> Result<Self, AnnSearchErrors> {
+        // The index keeps its rows in leaf order but its graph in input order,
+        // so the rows go back to input order to match.
+        let mut old_to_new = vec![0u32; nnd.n];
+        for (new_id, &old_id) in nnd.original_ids().iter().enumerate() {
+            old_to_new[old_id as usize] = new_id as u32;
+        }
+        let mut vectors = nnd.vectors_flat.to_owned();
+        permute_rows_in_place(&mut vectors, nnd.dim, &old_to_new);
+        let mut norms = nnd.norms.to_owned();
+        if !norms.is_empty() {
+            permute_rows_in_place(&mut norms, 1, &old_to_new);
+        }
         Self::build_from_knn(
-            nnd.vectors_flat.to_owned(),
+            vectors,
             nnd.n,
             nnd.dim,
-            nnd.norms.to_owned(),
+            norms,
             nnd.metric(),
             nnd.graph(),
             nnd.k,

@@ -1107,7 +1107,8 @@ pub trait NNDescentQuery<T> {
 /// block(s) owning its endpoints, and every block is applied by one task.
 #[cfg_attr(feature = "serialise", derive(serde::Serialize, serde::Deserialize))]
 pub struct NNDescent<T> {
-    /// Original vectors, flattened row-major
+    /// Vectors, flattened row-major, in leaf order. `original_ids` maps a row
+    /// back to its input position.
     pub vectors_flat: Vec<T>,
     /// Dimensionality of the vectors
     pub dim: usize,
@@ -1115,27 +1116,28 @@ pub struct NNDescent<T> {
     pub n: usize,
     /// Neighbours per node in the generated kNN graph
     pub k: usize,
-    /// Pre-computed L2 norms (Cosine only; empty for Euclidean)
+    /// Pre-computed L2 norms in leaf order (Cosine only; empty for Euclidean)
     pub norms: Vec<T>,
     /// Distance metric of the index
     metric: Dist,
     /// Forest used for graph initialisation and query entry points. Annoy for
-    /// Euclidean/Cosine, Kd for Manhattan. Trees only: leaf ids are original
-    /// ids and distances use `vectors_flat`. `None` only for the graph-only
+    /// Euclidean/Cosine, Kd for Manhattan. Trees only: leaf ids are rows of
+    /// `vectors_flat`. `None` only for the graph-only
     /// build, [`NNDescent::build_graph_only`], whose callers take the struct
     /// apart and never hand it out.
     forest: Option<Forest<T>>,
-    /// Flat kNN graph of size `n * k`, sorted per node, undiversified. What
-    /// `extract_knn`, `graph()` and NSG read.
+    /// Flat kNN graph of size `n * k`, sorted per node, undiversified, in
+    /// original row order and ids. What `extract_knn`, `graph()` and NSG read.
     pub(crate) graph: Vec<(u32, T)>,
-    /// Flat id-only adjacency of size `n * k` the query walks: the diversified
-    /// graph when `diversify_prob > 0`, otherwise the ids of `graph`.
+    /// Flat id-only adjacency of size `n * k` the query walks, in leaf order:
+    /// the diversified graph when `diversify_prob > 0`, otherwise the ids of
+    /// `graph`.
     /// Sentinel-padded. Queries never read the stored distances, so they are
     /// not kept here.
     query_graph: Vec<u32>,
     /// Whether construction converged
     converged: bool,
-    /// Original indices - for trait purposes
+    /// Input position of each row of `vectors_flat`
     original_ids: Vec<u32>,
     /// Smallest non-zero edge distance in `graph`, the floor of the query's
     /// epsilon bound. Derived from `graph`, so not serialised.
@@ -1219,7 +1221,10 @@ where
         verbosity: Verbosity,
     ) -> Result<Self, AnnSearchErrors> {
         let log = BuildLog::new("NNDescent index", verbosity);
-        let (vectors_flat, n, dim) = data.into_row_major();
+        let (mut vectors_flat, n, dim) = data.into_row_major();
+        // Leaf order puts graph neighbours near each other in memory, which
+        // both the descent's gathers and the query walk read.
+        let original_ids = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
 
         let norms = if metric == Dist::Cosine {
             (0..n)
@@ -1253,7 +1258,7 @@ where
             query_graph: Vec::new(),
             converged: false,
             forest: Some(forest),
-            original_ids: (0..n as u32).collect(),
+            original_ids: Vec::new(),
             min_edge_dist: 0.0,
         };
 
@@ -1285,6 +1290,7 @@ where
             graph.iter().map(|&(pid, _)| pid).collect()
         };
 
+        let graph = graph_to_original_order(&graph, k, &original_ids);
         let min_edge_dist = min_edge_dist(&graph);
         log.finish();
 
@@ -1299,7 +1305,7 @@ where
             query_graph,
             converged,
             forest: builder.forest,
-            original_ids: (0..n as u32).collect(),
+            original_ids,
             min_edge_dist,
         })
     }
@@ -2570,7 +2576,11 @@ where
             T::one()
         };
 
-        self.query_internal(query_vec, query_norm, k, epsilon)
+        let (mut ids, dists) = self.query_internal(query_vec, query_norm, k, epsilon)?;
+        for id in ids.iter_mut() {
+            *id = self.original_ids[*id] as usize;
+        }
+        Ok((ids, dists))
     }
 
     /// Query using a matrix row reference.
@@ -2664,7 +2674,11 @@ where
             .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
         progress.finish();
 
-        Ok(pack_knn_results(results, return_dist))
+        let mut ordered = vec![(Vec::new(), Vec::new()); self.n];
+        for (row, res) in results.into_iter().enumerate() {
+            ordered[self.original_ids[row] as usize] = res;
+        }
+        Ok(pack_knn_results(ordered, return_dist))
     }
 
     /// Returns the size of the index in bytes
@@ -2823,6 +2837,40 @@ fn min_edge_dist<T: AnnSearchFloat>(graph: &[(u32, T)]) -> f64 {
             Some(m.map_or(d, |m: f64| m.min(d)))
         })
         .unwrap_or(0.0)
+}
+
+/// Move a leaf-order kNN graph into input row order and ids.
+///
+/// ### Params
+///
+/// * `graph` - Flat `(id, distance)` graph of row stride `k`, sentinel-padded
+/// * `k` - Row stride
+/// * `new_to_old` - Input position of each leaf-order row
+///
+/// ### Returns
+///
+/// The same graph with rows and ids in input order.
+fn graph_to_original_order<T: AnnSearchFloat>(
+    graph: &[(u32, T)],
+    k: usize,
+    new_to_old: &[u32],
+) -> Vec<(u32, T)> {
+    let mut old_to_new = vec![0u32; new_to_old.len()];
+    for (new_id, &old_id) in new_to_old.iter().enumerate() {
+        old_to_new[old_id as usize] = new_id as u32;
+    }
+    let mut out = vec![(SENTINEL_PID as u32, T::max_value()); graph.len()];
+    out.par_chunks_mut(k)
+        .zip(old_to_new.par_iter())
+        .for_each(|(row, &new_id)| {
+            let src = &graph[new_id as usize * k..(new_id as usize + 1) * k];
+            for (slot, &(pid, d)) in row.iter_mut().zip(src) {
+                if pid as usize != SENTINEL_PID {
+                    *slot = (new_to_old[pid as usize], d);
+                }
+            }
+        });
+    out
 }
 
 /// Generates the `NNDescentQuery` impl for a concrete float type.
@@ -3036,6 +3084,14 @@ mod tests {
             1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0,
         ];
         Mat::from_fn(5, 3, |i, j| data[i * 3 + j])
+    }
+
+    /// Input rows flattened row-major. The index holds its own rows in leaf
+    /// order, so tests that check `graph` against the data read these.
+    fn row_major(mat: &Mat<f32>) -> Vec<f32> {
+        (0..mat.nrows())
+            .flat_map(|i| (0..mat.ncols()).map(move |j| mat[(i, j)]))
+            .collect()
     }
 
     /// Return the non-sentinel neighbours for node `i`.
@@ -3820,6 +3876,7 @@ mod tests {
         );
 
         let dim = index.dim;
+        let input = row_major(&mat);
         for i in 0..index.n {
             for &(pid, d) in &index.graph[i * index.k..(i + 1) * index.k] {
                 let pid = pid as usize;
@@ -3827,8 +3884,8 @@ mod tests {
                     continue;
                 }
                 let exact = f32::euclidean_simd(
-                    &index.vectors_flat[i * dim..(i + 1) * dim],
-                    &index.vectors_flat[pid * dim..(pid + 1) * dim],
+                    &input[i * dim..(i + 1) * dim],
+                    &input[pid * dim..(pid + 1) * dim],
                 );
                 let rel = (d - exact).abs() / exact.max(f32::MIN_POSITIVE);
                 assert!(
@@ -3862,10 +3919,11 @@ mod tests {
         let k = index.k;
         let dim = index.dim;
         let rows = index.extract_knn(None, false, false).0;
+        let input = row_major(&mat);
         let mut hits = 0usize;
         let mut total = 0usize;
         for i in 0..index.n {
-            let query = &index.vectors_flat[i * dim..(i + 1) * dim];
+            let query = &input[i * dim..(i + 1) * dim];
             let (truth, _) = index.exhaustive_query(query, k + 1).unwrap();
             let truth: Vec<usize> = truth.into_iter().filter(|&j| j != i).take(k).collect();
             for t in &truth {
@@ -3905,6 +3963,7 @@ mod tests {
         );
 
         let dim = index.dim;
+        let input = row_major(&mat);
         for i in 0..index.n {
             for &(pid, d) in &index.graph[i * index.k..(i + 1) * index.k] {
                 let pid = pid as usize;
@@ -3912,8 +3971,8 @@ mod tests {
                     continue;
                 }
                 let exact = f32::euclidean_simd(
-                    &index.vectors_flat[i * dim..(i + 1) * dim],
-                    &index.vectors_flat[pid * dim..(pid + 1) * dim],
+                    &input[i * dim..(i + 1) * dim],
+                    &input[pid * dim..(pid + 1) * dim],
                 );
                 assert_eq!(d, exact);
             }
