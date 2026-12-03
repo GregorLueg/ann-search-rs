@@ -226,6 +226,58 @@ fn check(code: c_int, op: &'static str) -> Result<(), AnnSearchErrors> {
 
 unsafe extern "C" {
     fn mlx_clear_cache() -> c_int;
+    fn mlx_get_active_memory(res: *mut usize) -> c_int;
+    fn mlx_device_new() -> mlx_device;
+    fn mlx_device_free(dev: mlx_device) -> c_int;
+    fn mlx_get_default_device(dev: *mut mlx_device) -> c_int;
+    fn mlx_device_info_new() -> mlx_device_info;
+    fn mlx_device_info_free(info: mlx_device_info) -> c_int;
+    fn mlx_device_info_get(info: *mut mlx_device_info, dev: mlx_device) -> c_int;
+    fn mlx_device_info_get_size(
+        value: *mut usize,
+        info: mlx_device_info,
+        key: *const c_char,
+    ) -> c_int;
+}
+
+/// `mlx_device`: an opaque handle around a pointer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct mlx_device {
+    ctx: *mut c_void,
+}
+
+/// `mlx_device_info`: an opaque handle around a pointer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct mlx_device_info {
+    ctx: *mut c_void,
+}
+
+/// Device memory MLX holds now and the default device's recommended working
+/// set, in bytes.
+///
+/// ### Returns
+///
+/// `Some((active, budget))`, or `None` when either cannot be read
+pub fn memory_budget() -> Option<(usize, usize)> {
+    let key = CString::new("max_recommended_working_set_size").expect("no NUL");
+    let mut active = 0usize;
+    let mut budget = 0usize;
+    // SAFETY: every handle is created and freed here; out-pointers are live
+    // locals.
+    let ok = unsafe {
+        let mut dev = mlx_device_new();
+        let mut info = mlx_device_info_new();
+        let ok = mlx_get_active_memory(&mut active) == 0
+            && mlx_get_default_device(&mut dev) == 0
+            && mlx_device_info_get(&mut info, dev) == 0
+            && mlx_device_info_get_size(&mut budget, info, key.as_ptr()) == 0;
+        mlx_device_info_free(info);
+        mlx_device_free(dev);
+        ok
+    };
+    (ok && budget > 0).then_some((active, budget))
 }
 
 /// Hand MLX's cached free buffers back to the system.

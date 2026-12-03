@@ -41,6 +41,9 @@ struct Args {
     /// Beam widths to sweep
     #[arg(long, value_delimiter = ',', default_value = "16,32,64,128,256")]
     beams: Vec<usize>,
+    /// `half_vectors` for the shipped modes; unset leaves it to the budget
+    #[arg(long)]
+    half: Option<bool>,
     /// Skip the wgpu kernel
     #[arg(long)]
     no_wgpu: bool,
@@ -234,7 +237,7 @@ fn main() {
         .unwrap();
         println!("MLX NN-Descent/CAGRA build {:.1} s", t.elapsed().as_secs_f64());
         for &bw in &a.beams {
-            let p = CagraMlxSearchParams::new(Some(bw), Some(3 * bw), None, None);
+            let p = CagraMlxSearchParams::new(Some(bw), Some(3 * bw), None, None, a.half);
             let (secs, (ids, _)) = time_best(|| {
                 query_nndescent_index_mlx((&test[..], nq, dim), &idx, k, Some(p.clone()), false, Verbosity::Quiet)
                     .unwrap()
@@ -254,7 +257,7 @@ fn main() {
         .unwrap();
         println!("wgpu NN-Descent/CAGRA build {:.1} s", t.elapsed().as_secs_f64());
         for &bw in &a.beams {
-            let p = || CagraGpuSearchParams::new(Some(bw), Some(3 * bw), None, None);
+            let p = || CagraGpuSearchParams::new(Some(bw), Some(3 * bw), None, None, a.half);
             let (secs, (ids, _)) = time_best(|| {
                 query_nndescent_index_gpu((&test[..], nq, dim), &mut idx, k, Some(p()), false, Verbosity::Quiet)
                     .unwrap()
@@ -278,12 +281,12 @@ fn main() {
                 query_pipnn_index((&test[..], nq, dim), &cpu, k, Some(bw), false, Verbosity::Quiet).unwrap()
             });
             println!("pipnn cpu  beam {bw:>4} qps {:>9.0} recall {:.4}", nq as f64 / secs, recall(&truth, cols, &ids, k));
-            let p = CagraMlxSearchParams::new(Some(bw), Some(3 * bw), None, None);
+            let p = CagraMlxSearchParams::new(Some(bw), Some(3 * bw), None, None, a.half);
             let (secs, (ids, _)) = time_best(|| {
                 query_pipnn_index_mlx((&test[..], nq, dim), &mlx, k, Some(p.clone()), false, Verbosity::Quiet).unwrap()
             });
             println!("pipnn mlx  beam {bw:>4} qps {:>9.0} recall {:.4}", nq as f64 / secs, recall(&truth, cols, &ids, k));
-            let p = || CagraGpuSearchParams::new(Some(bw), Some(3 * bw), None, None);
+            let p = || CagraGpuSearchParams::new(Some(bw), Some(3 * bw), None, None, a.half);
             let (secs, (ids, _)) = time_best(|| {
                 query_pipnn_index_gpu((&test[..], nq, dim), &gpu, k, Some(p()), false, Verbosity::Quiet).unwrap()
             });
@@ -410,7 +413,7 @@ fn main() {
             let it_q = stats.iter().map(|s| s.2).sum::<usize>() as f64 / nq as f64;
             let in_q = stats.iter().map(|s| s.3).sum::<usize>() as f64 / nq as f64;
 
-            let params = || CagraMlxSearchParams::new(Some(bw), Some(iters), Some(n_entry), Some(expand));
+            let params = || CagraMlxSearchParams::new(Some(bw), Some(iters), Some(n_entry), Some(expand), None);
             let (secs, (ids, _)) = time_best(|| {
                 mlx.search(&test, nq, k, Some(params()), Some(&entries), 42)
                     .unwrap()
@@ -438,7 +441,7 @@ fn main() {
             row("mlx", secs, &found);
 
             if !a.no_wgpu {
-                let gp = CagraGpuSearchParams::new(Some(bw), Some(iters), Some(n_entry), Some(expand));
+                let gp = CagraGpuSearchParams::new(Some(bw), Some(iters), Some(n_entry), Some(expand), None);
                 let (secs, (ids, _)) = time_best(|| {
                     cagra_search_batch_gpu(
                         &test,

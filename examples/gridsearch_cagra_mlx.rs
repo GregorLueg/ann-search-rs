@@ -240,7 +240,7 @@ fn main() {
 
     for &bw in &beam_widths {
         let max_iters = bw * 3;
-        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None);
+        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None, None);
 
         // External query
         println!(
@@ -283,7 +283,7 @@ fn main() {
         });
 
         // Self query
-        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None);
+        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None, None);
 
         println!("Self-querying CAGRA (beam_width={})...", bw);
         let start = Instant::now();

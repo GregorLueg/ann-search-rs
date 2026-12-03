@@ -4248,7 +4248,7 @@ where
 /// * `index` - Reference to built index
 /// * `k` - Number of neighbours
 /// * `query_params` - Optional GPU beam search parameters. Pass
-///   `CagraGpuSearchParams::new(Some(ef), None, None, None)` to widen the beam.
+///   `CagraGpuSearchParams::new(Some(ef), None, None, None, None)` to widen the beam.
 /// * `return_dist` - Return distances
 /// * `verbosity` - See [`Verbosity`]
 ///

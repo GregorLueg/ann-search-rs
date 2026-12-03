@@ -10,6 +10,9 @@ use cubecl::frontend::{Float, Shared};
 use cubecl::prelude::*;
 use cubecl_utils_rs::prelude::*;
 use rand::{rngs::SmallRng, Rng, SeedableRng};
+use std::sync::Mutex;
+
+use cubecl::MemoryScope;
 
 use crate::gpu::*;
 use crate::utils::rp_forest::{flatten_router, ForestRouter};
@@ -49,6 +52,11 @@ pub struct CagraGpuSearchParams {
     pub n_entry_points: Option<usize>,
     /// Number of neighbours to explore per iteration
     pub expand_per_iter: Option<usize>,
+    /// Walk the graph on an fp16 copy of the vectors and rescore the head of
+    /// the beam in f32. `Some(true)` or `Some(false)` forces it; `None` makes
+    /// the copy only while it keeps the device under `HALF_BUDGET_FRACTION`
+    /// of its memory budget. Needs `shader-f16` either way.
+    pub half_vectors: Option<bool>,
 }
 
 impl CagraGpuSearchParams {
@@ -62,6 +70,8 @@ impl CagraGpuSearchParams {
     /// * `n_entry_points` - Number of entry points to use in the CAGRA graph.
     /// * `expand_per_iter` - Number of additional neighbours to explore per
     ///   iteration. Usually something between 1 to 4.
+    /// * `half_vectors` - Search on an fp16 copy of the vectors. `None` decides
+    ///   from the device memory budget.
     ///
     /// ### Returns
     ///
@@ -71,12 +81,14 @@ impl CagraGpuSearchParams {
         max_beam_iters: Option<usize>,
         n_entry_points: Option<usize>,
         expand_per_iter: Option<usize>,
+        half_vectors: Option<bool>,
     ) -> Self {
         Self {
             beam_width,
             max_beam_iters,
             n_entry_points,
             expand_per_iter,
+            half_vectors,
         }
     }
 
@@ -120,6 +132,7 @@ impl CagraGpuSearchParams {
             max_beam_iters: Some(max_beam_iters),
             n_entry_points: None,
             expand_per_iter: None,
+            half_vectors: None,
         }
     }
 }
@@ -127,7 +140,7 @@ impl CagraGpuSearchParams {
 /// Default implementation for CagraGpuSearchParams
 impl Default for CagraGpuSearchParams {
     fn default() -> Self {
-        Self::new(None, None, None, None)
+        Self::new(None, None, None, None, None)
     }
 }
 
@@ -1332,37 +1345,85 @@ pub fn cagra_beam_search_plane<F: Float, S: Float, N: Size>(
 // Dispatch //
 //////////////
 
-/// fp16 copy of device rows for the beam search, when the device takes fp16
-/// and every value is in range.
+/// With `half_vectors: None`, the fp16 copy is made only if what the client
+/// holds plus the copy stays under this share of the device memory budget.
+pub const HALF_BUDGET_FRACTION: f64 = 0.8;
+
+/// An index's fp16 copy of its device rows, made on the first search that
+/// asks for it.
+#[derive(Default)]
+pub(crate) enum HalfRows {
+    /// Not attempted yet
+    #[default]
+    Untried,
+    /// The device lacks fp16 or a value would overflow it
+    Unavailable,
+    /// Resident
+    Ready(GpuTensor<half::f16>),
+}
+
+/// The fp16 copy this search should walk on, making it if needed.
 ///
 /// ### Params
 ///
-/// * `rows` - Padded device rows, unit-normalised under cosine
-/// * `shape` - `[n, dim_padded]`
+/// * `state` - The index's copy, shared across searches
+/// * `choice` - `half_vectors` from the search parameters
+/// * `rows` - Builds the padded device rows, unit-normalised under cosine;
+///   only called when the copy is made
+/// * `n` - Rows
+/// * `dim_padded` - Padded row length
 /// * `client` - GPU compute client
 ///
 /// ### Returns
 ///
-/// The fp16 tensor, or `None` when the device lacks fp16 or a value would
-/// overflow it
-pub(crate) fn upload_half_rows<T: CubeclFloat>(
-    rows: &[T],
-    shape: Vec<usize>,
+/// The fp16 tensor, or `None` to walk on f32
+pub(crate) fn resolve_half_rows<T: CubeclFloat>(
+    state: &Mutex<HalfRows>,
+    choice: Option<bool>,
+    rows: impl FnOnce() -> Vec<T>,
+    n: usize,
+    dim_padded: usize,
     client: &Client,
 ) -> Result<Option<GpuTensor<half::f16>>, AnnSearchErrors> {
+    if choice == Some(false) {
+        return Ok(None);
+    }
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    match &*state {
+        HalfRows::Ready(h) => return Ok(Some(h.clone())),
+        HalfRows::Unavailable => return Ok(None),
+        HalfRows::Untried => {}
+    }
+    if choice.is_none() {
+        let extra = (n * dim_padded * size_of::<half::f16>()) as f64;
+        if let Some(budget) = client.properties().memory.max_memory() {
+            let held = client.memory_report(MemoryScope::Device).usage().bytes_reserved;
+            if held as f64 + extra > HALF_BUDGET_FRACTION * budget as f64 {
+                return Ok(None);
+            }
+        }
+    }
     let f16_ok = client
         .properties()
         .supports_type(cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16));
+    let rows = if f16_ok { rows() } else { Vec::new() };
     let max = half::f16::MAX.to_f32();
-    let in_range = rows.iter().all(|x| x.to_f32().is_some_and(|v| v.abs() <= max));
-    if !f16_ok || !in_range {
+    if !f16_ok || !rows.iter().all(|x| x.to_f32().is_some_and(|v| v.abs() <= max)) {
+        if choice == Some(true) {
+            println!(
+                "[WARNING] half_vectors: no fp16 on this device or a value exceeds its range; searching on f32"
+            );
+        }
+        *state = HalfRows::Unavailable;
         return Ok(None);
     }
     let h: Vec<half::f16> = rows
         .iter()
         .map(|x| half::f16::from_f32(x.to_f32().unwrap_or(0.0)))
         .collect();
-    Ok(Some(GpuTensor::<half::f16>::from_slice(&h, shape, client)?))
+    let t = GpuTensor::<half::f16>::from_slice(&h, vec![n, dim_padded], client)?;
+    *state = HalfRows::Ready(t.clone());
+    Ok(Some(t))
 }
 
 /// Batch CAGRA beam search on GPU.
