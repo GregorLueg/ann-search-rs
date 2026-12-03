@@ -19,7 +19,7 @@ use crate::quantised::sq8u_codec::*;
 use crate::quantised::uniform_quant::*;
 use crate::utils::graph_utils::*;
 use crate::utils::heap_structs::BoundedMaxHeap;
-use crate::utils::pack_knn_results;
+use crate::utils::{pack_knn_results, prefetch_read};
 use crate::utils::verbosity::{BuildLog, QueryProgress};
 
 ////////////////////////
@@ -311,23 +311,33 @@ where
 
         // Infinity until the heap fills, so no separate "not yet full" arm.
         let mut furthest = state.results.threshold();
+        let mut pending: Vec<usize> = Vec::with_capacity(self.graph.degree());
 
         while let Some(Reverse((current_dist, current_id))) = state.candidates.pop() {
             if current_dist.0 > furthest {
                 break;
             }
 
+            // Every unvisited neighbour gets scored, so gathering them first
+            // changes no result; it lets all their row loads fly at once.
+            if let Some(Reverse((_, next))) = state.candidates.peek() {
+                prefetch_read(self.graph.neighbours(*next).as_ptr());
+            }
+            pending.clear();
             for &neighbour in self.graph.neighbours(current_id) {
                 if neighbour == u32::MAX {
                     break;
                 }
                 let neighbour_id = neighbour as usize;
-
                 if state.is_visited(neighbour_id) {
                     continue;
                 }
                 state.mark_visited(neighbour_id);
+                self.codec.prefetch(neighbour_id);
+                pending.push(neighbour_id);
+            }
 
+            for &neighbour_id in &pending {
                 let d = self.codec.score(encoded, neighbour_id);
                 if d < furthest {
                     state
@@ -558,23 +568,32 @@ where
         state.results.push(entry_dist, entry_node);
 
         let mut furthest = state.results.threshold();
+        let mut pending: Vec<usize> = Vec::with_capacity(self.graph.degree());
 
         while let Some(Reverse((current_dist, current_id))) = state.candidates.pop() {
             if current_dist.0 > furthest {
                 break;
             }
 
+            // Same gather-then-score as `search_base_layer`.
+            if let Some(Reverse((_, next))) = state.candidates.peek() {
+                prefetch_read(self.graph.neighbours(*next).as_ptr());
+            }
+            pending.clear();
             for &neighbour in self.graph.neighbours(current_id) {
                 if neighbour == u32::MAX {
                     break;
                 }
                 let neighbour_id = neighbour as usize;
-
                 if state.is_visited(neighbour_id) {
                     continue;
                 }
                 state.mark_visited(neighbour_id);
+                self.codec.prefetch(neighbour_id);
+                pending.push(neighbour_id);
+            }
 
+            for &neighbour_id in &pending {
                 let d = self.codec.score_sym(id, neighbour_id);
                 if d < furthest {
                     state

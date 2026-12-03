@@ -75,6 +75,16 @@ where
     /// A value monotone in the true distance
     fn score(&self, query: &Self::Query, id: usize) -> T;
 
+    /// Hint the cache to start loading everything [`Self::score`] reads for
+    /// `id`. The walk calls it on a whole neighbour list before scoring any of
+    /// it, so the loads overlap. A no-op by default.
+    ///
+    /// ### Params
+    ///
+    /// * `id` - Index of the stored vector
+    #[inline(always)]
+    fn prefetch(&self, _id: usize) {}
+
     /// Cheap first-tier score and a lower bound on [`Self::score`].
     ///
     /// The walk steers its beam and the upper-layer descent by the first
