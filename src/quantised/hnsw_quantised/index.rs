@@ -921,13 +921,23 @@ mod tests {
         )
         .unwrap();
 
+        // Recall in the codec's own space, ties counted as hits. Against the
+        // float truth the codes tie, and which tied id a walk returns is luck,
+        // so a narrow beam could beat a wide one by a hit or two.
+        let codec = index.codec();
         let recall_at = |ef: usize| {
             let mut hits = 0usize;
             for i in 0..50 {
                 let q = &data[i * dim..(i + 1) * dim];
-                let truth = brute_force(&data, n, dim, q, k);
+                let encoded = codec.encode_query(q).unwrap();
+                let mut scores: Vec<f32> = (0..n).map(|j| codec.score(&encoded, j)).collect();
+                scores.sort_by(f32::total_cmp);
+                let kth = scores[k - 1];
                 let (got, _) = index.query(q, k, ef).unwrap();
-                hits += got.iter().filter(|id| truth.contains(id)).count();
+                hits += got
+                    .iter()
+                    .filter(|&&id| codec.score(&encoded, id) <= kth)
+                    .count();
             }
             hits as f64 / (50 * k) as f64
         };
