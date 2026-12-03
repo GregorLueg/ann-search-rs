@@ -68,6 +68,9 @@ pub type mlx_dtype = c_int;
 /// `MLX_UINT32` in the `mlx_dtype` enum.
 pub const MLX_UINT32: mlx_dtype = 3;
 
+/// `MLX_FLOAT16` in the `mlx_dtype` enum.
+pub const MLX_FLOAT16: mlx_dtype = 9;
+
 /// `MLX_FLOAT32` in the `mlx_dtype` enum.
 pub const MLX_FLOAT32: mlx_dtype = 10;
 
@@ -106,6 +109,7 @@ unsafe extern "C" {
         s: mlx_stream,
     ) -> c_int;
     fn mlx_transpose(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> c_int;
+    fn mlx_astype(res: *mut mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) -> c_int;
     fn mlx_concatenate_axis(
         res: *mut mlx_array,
         arrays: mlx_vector_array,
@@ -424,6 +428,22 @@ impl Array {
     pub fn transpose(&self, s: &Stream) -> Result<Array, AnnSearchErrors> {
         op_into("mlx_transpose", |out| unsafe {
             mlx_transpose(out, self.raw, s.raw)
+        })
+    }
+
+    /// Cast to another element type.
+    ///
+    /// ### Params
+    ///
+    /// * `dtype` - Target element type
+    /// * `s` - Stream to run on
+    ///
+    /// ### Returns
+    ///
+    /// The (lazy) cast
+    pub fn astype(&self, dtype: mlx_dtype, s: &Stream) -> Result<Array, AnnSearchErrors> {
+        op_into("mlx_astype", |out| unsafe {
+            mlx_astype(out, self.raw, dtype, s.raw)
         })
     }
 

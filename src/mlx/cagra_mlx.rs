@@ -59,6 +59,12 @@ const MID_MIN_TG_BYTES: usize = 11 * 1024;
 /// Beam entries expanded per iteration
 const EXPAND_PER_ITER: usize = 3;
 
+/// Floor on the beam slots rescored from f32 after an fp16 walk
+const RERANK_MIN: usize = 32;
+
+/// Largest finite fp16 value; data past it keeps the f32 walk
+const F16_MAX: f32 = 65504.0;
+
 /// Number of entry points per query
 pub const N_ENTRY_POINTS_MLX: usize = 8;
 
@@ -93,8 +99,15 @@ const MLX_DEVICE_MIN_ELEMS: usize = 8;
 /// `EXPAND` (parents per iteration), `N_ENTRY`, `MAX_ITERS`, `COSINE`,
 /// `K_OUT`, `N` (graph size), `LPN` (lanes per scored neighbour, a power of 2
 /// up to 32, see [`lanes_per_neighbour`]), `R_TREES` and `R_DEPTH` (router
-/// shape, `R_TREES = 0` when not routed), `KEEP` (routed candidates kept) and
-/// `ENTRIES_ONLY` (stop after routing and write the kept entries out).
+/// shape, `R_TREES = 0` when not routed), `KEEP` (routed candidates kept),
+/// `ENTRIES_ONLY` (stop after routing and write the kept entries out),
+/// `RERANK` and `RR` (rescore the first `RR` beam slots from `vexact`). `VT4`
+/// is the `vectors` element type, `half4` or `float4`, prepended as a define.
+///
+/// The walk reads `vectors`, which may be fp16; the query stays f32. With
+/// `RERANK` the first `RR` beam slots are rescored from the f32 `vexact` at
+/// the end and ranked again, so returned distances and their order are
+/// exact.
 ///
 /// Semantics follow the wgpu kernel: entries seed the beam, each iteration
 /// claims the `EXPAND` best unexpanded beam entries, scores their unvisited
@@ -134,7 +147,7 @@ const BEAM_SOURCE: &str = r#"
     if (OCC > 1) occ[lane % OCC] = lane;
 
     const device float4* q4 = (const device float4*)queries + (ulong)(qbase[0] + qi) * DIM4;
-    const device float4* v4 = (const device float4*)vectors;
+    const device VT4* v4 = (const device VT4*)vectors;
     for (uint i = lane; i < DIM4; i += 32) sq[i] = q4[i];
     for (uint i = lane; i < HASH; i += 32) atomic_store_explicit(&vis[i], SENT, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -161,13 +174,13 @@ const BEAM_SOURCE: &str = r#"
 
     // One lane, whole row.
     #define DIST(NODE, OUT) { \
-        const device float4* x4_ = v4 + (ulong)(NODE) * DIM4; \
+        const device VT4* x4_ = v4 + (ulong)(NODE) * DIM4; \
         float s_ = 0.0f; \
         if (COSINE) { \
-            for (int i_ = 0; i_ < DIM4; i_++) s_ += dot(sq[i_], x4_[i_]); \
+            for (int i_ = 0; i_ < DIM4; i_++) s_ += dot(sq[i_], float4(x4_[i_])); \
             OUT = 1.0f - s_ / (qnorm * norms[NODE]); \
         } else { \
-            for (int i_ = 0; i_ < DIM4; i_++) { float4 d_ = sq[i_] - x4_[i_]; s_ += dot(d_, d_); } \
+            for (int i_ = 0; i_ < DIM4; i_++) { float4 d_ = sq[i_] - float4(x4_[i_]); s_ += dot(d_, d_); } \
             OUT = s_; \
         } \
     }
@@ -177,10 +190,11 @@ const BEAM_SOURCE: &str = r#"
     #define COOP_DIST(VALID, NODE, OUT) { \
         float a_ = 0.0f; \
         if (VALID) { \
-            const device float4* x4_ = v4 + (ulong)(NODE) * DIM4; \
+            const device VT4* x4_ = v4 + (ulong)(NODE) * DIM4; \
             for (uint i_ = sub; i_ < (uint)DIM4; i_ += LPN) { \
-                if (COSINE) a_ += dot(sq[i_], x4_[i_]); \
-                else { float4 d_ = sq[i_] - x4_[i_]; a_ += dot(d_, d_); } \
+                float4 xv_ = float4(x4_[i_]); \
+                if (COSINE) a_ += dot(sq[i_], xv_); \
+                else { float4 d_ = sq[i_] - xv_; a_ += dot(d_, d_); } \
             } \
         } \
         for (uint o_ = LPN / 2; o_ > 0; o_ >>= 1) a_ += simd_shuffle_xor(a_, (ushort)o_); \
@@ -370,9 +384,54 @@ const BEAM_SOURCE: &str = r#"
 
     device uint* oi = out_idx + (ulong)qi * K_OUT;
     device float* od = out_dist + (ulong)qi * K_OUT;
-    for (int b = 0; b < BPL; b++) {
-        uint slot = (uint)b * 32 + lane;
-        if (slot < (uint)K_OUT && slot < (uint)BW) { oi[slot] = bi[b]; od[slot] = bd[b]; }
+    if (RERANK) {
+        // Exact rescoring of the beam from the f32 copy, then a rank by
+        // (distance, slot) so the write needs no sort.
+        // Only the first RR slots: the rest go to the back of the ranking.
+        const device float4* e4 = (const device float4*)vexact;
+        for (int b = 0; b < BPL; b++) {
+            float nd = INFINITY;
+            for (uint j = 0; j < 32u / NPP; j++) {
+                uint src = j * NPP + grp;
+                uint id = simd_shuffle(bi[b], (ushort)src);
+                bool ok = (uint)b * 32 + src < (uint)RR && id != SENT;
+                float a = 0.0f;
+                if (ok) {
+                    const device float4* x4_ = e4 + (ulong)id * DIM4;
+                    for (uint i_ = sub; i_ < (uint)DIM4; i_ += LPN) {
+                        if (COSINE) a += dot(sq[i_], x4_[i_]);
+                        else { float4 d_ = sq[i_] - x4_[i_]; a += dot(d_, d_); }
+                    }
+                }
+                for (uint o_ = LPN / 2; o_ > 0; o_ >>= 1) a += simd_shuffle_xor(a, (ushort)o_);
+                if (COSINE && ok) a = 1.0f - a / (qnorm * norms[id]);
+                if (!ok) a = INFINITY;
+                float got = simd_shuffle(a, (ushort)((lane % NPP) * LPN));
+                if (lane / NPP == j) nd = got;
+            }
+            bd[b] = nd;
+        }
+        uint rk[BPL];
+        for (int b = 0; b < BPL; b++) rk[b] = 0;
+        for (int b2 = 0; b2 < BPL; b2++) {
+            for (ushort l2 = 0; l2 < 32; l2++) {
+                float d2 = simd_shuffle(bd[b2], l2);
+                uint s2 = (uint)b2 * 32 + l2;
+                for (int b = 0; b < BPL; b++) {
+                    uint s1 = (uint)b * 32 + lane;
+                    rk[b] += (uint)(d2 < bd[b] || (d2 == bd[b] && s2 < s1));
+                }
+            }
+        }
+        for (int b = 0; b < BPL; b++) {
+            uint slot = (uint)b * 32 + lane;
+            if (slot < (uint)BW && rk[b] < (uint)K_OUT) { oi[rk[b]] = bi[b]; od[rk[b]] = bd[b]; }
+        }
+    } else {
+        for (int b = 0; b < BPL; b++) {
+            uint slot = (uint)b * 32 + lane;
+            if (slot < (uint)K_OUT && slot < (uint)BW) { oi[slot] = bi[b]; od[slot] = bd[b]; }
+        }
     }
     for (uint s = (uint)BW + lane; s < (uint)K_OUT; s += 32) { oi[s] = SENT; od[s] = INFINITY; }
     if (OCC > 1 && lane == 0 && occ[0] == SENT) od[0] = INFINITY;
@@ -613,6 +672,9 @@ pub struct CagraSearchMlx {
     graph: Array,
     /// Forest router on the device, if attached
     router: Option<RouterMlx>,
+    /// fp16 copy of `vectors` the walk scores against, `None` when a value
+    /// would overflow fp16; `vectors` then serves both the walk and the rerank
+    vectors_half: Option<Array>,
     /// Beam search kernel, see [`BEAM_SOURCE`]
     kernel: MetalKernel,
     /// Stream every op runs on. Declared last so it drops after the arrays.
@@ -739,7 +801,19 @@ impl CagraSearchMlx {
             Array::from_f32(&[0.0], &[1])
         };
         let graph = Array::from_u32(&nav_graph, &[n as i32, degree as i32]);
+        let vectors_half = if vectors_flat.iter().all(|x| x.abs() <= F16_MAX) {
+            let h = vectors.astype(MLX_FLOAT16, &stream)?;
+            eval_all(&[&h], false)?;
+            Some(h)
+        } else {
+            None
+        };
         eval_all(&[&vectors, &norms, &graph], false)?;
+        let vt4 = if vectors_half.is_some() { "half4" } else { "float4" };
+        let names = [
+            "vectors", "norms", "graph", "queries", "entries", "qbase", "rproj", "rmed", "loff",
+            "lids", "vexact",
+        ];
 
         Ok(Self {
             n,
@@ -753,14 +827,12 @@ impl CagraSearchMlx {
             norms,
             graph,
             router: None,
+            vectors_half,
             kernel: MetalKernel::new(
                 "cagra_beam_search",
-                &[
-                    "vectors", "norms", "graph", "queries", "entries", "qbase", "rproj", "rmed",
-                    "loff", "lids",
-                ],
+                &names,
                 &["out_idx", "out_dist"],
-                BEAM_SOURCE,
+                &format!("#define VT4 {vt4}\n{BEAM_SOURCE}"),
             ),
             stream,
         })
@@ -1036,6 +1108,8 @@ impl CagraSearchMlx {
             ("KEEP", keep as i32),
             ("ENTRIES_ONLY", entries_only as i32),
             ("OCC", occ_words.max(1) as i32),
+            ("RERANK", self.vectors_half.is_some() as i32),
+            ("RR", width.max(1).min((2 * k).max(RERANK_MIN)) as i32),
         ];
         let dummy_f = upload_rows(&[], 0, 4, 4);
         let dummy_u = upload_u32(&[]);
@@ -1052,7 +1126,7 @@ impl CagraSearchMlx {
             let shape = [n_q as i32, k as i32];
             let mut out = self.kernel.apply(
                 &[
-                    &self.vectors,
+                    self.vectors_half.as_ref().unwrap_or(&self.vectors),
                     &self.norms,
                     &self.graph,
                     queries,
@@ -1062,6 +1136,7 @@ impl CagraSearchMlx {
                     rmed,
                     loff,
                     lids,
+                    &self.vectors,
                 ],
                 &[
                     OutputSpec {
@@ -1119,7 +1194,9 @@ impl CagraSearchMlx {
         } else {
             1
         };
+        let half = self.vectors_half.as_ref().map_or(0, |_| self.n * self.dim_padded * 2);
         let device = (self.n * self.dim_padded + norms) * size_of::<f32>()
+            + half
             + self.n * self.degree * size_of::<u32>();
         std::mem::size_of_val(self) + host + device
     }

@@ -45,6 +45,8 @@ pub struct PipnnIndexGpu<T: AnnSearchFloat + CubeclFloat> {
     device: Device,
     /// Device vectors, `[n, dim_padded]`
     vectors_gpu: GpuTensor<T>,
+    /// fp16 copy of `vectors_gpu` the search walks on, if the device takes it
+    vectors_half: Option<GpuTensor<half::f16>>,
     /// Device graph, `[n, r]`
     graph_gpu: GpuTensor<u32>,
     /// Device copy of `router`, `None` when it has no levels
@@ -103,6 +105,7 @@ where
         let dim_padded = dim.next_multiple_of(LINE_SIZE);
         let rows = device_rows(&vectors_flat, n, dim, dim_padded, metric);
         let vectors_gpu = GpuTensor::<T>::from_slice(&rows, vec![n, dim_padded], &client)?;
+        let vectors_half = upload_half_rows(&rows, vec![n, dim_padded], &client)?;
         drop(rows);
         let graph_gpu = GpuTensor::<u32>::from_slice(&graph, vec![n, r], &client)?;
         let router_gpu = RouterGpu::new(&router, dim, &client)?;
@@ -122,6 +125,7 @@ where
             router,
             device,
             vectors_gpu,
+            vectors_half,
             graph_gpu,
             router_gpu,
         })
@@ -178,6 +182,7 @@ where
             n_queries,
             self.dim,
             &self.vectors_gpu,
+            self.vectors_half.as_ref(),
             &self.graph_gpu,
             self.n,
             self.r,
@@ -227,6 +232,7 @@ where
             self.n,
             self.dim,
             &self.vectors_gpu,
+            self.vectors_half.as_ref(),
             &self.graph_gpu,
             self.n,
             self.r,

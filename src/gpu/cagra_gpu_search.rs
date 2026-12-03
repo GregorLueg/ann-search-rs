@@ -651,7 +651,7 @@ impl<T: CubeclFloat + AnnSearchFloat> RouterGpu<T> {
     /// One-element stand-ins for an unrouted launch.
     fn placeholder(client: &Client) -> Result<Self, AnnSearchErrors> {
         Ok(Self {
-            proj: GpuTensor::from_slice(&vec![T::zero(); LINE_SIZE], vec![1, LINE_SIZE], client)?,
+            proj: GpuTensor::from_slice(&[T::zero(); LINE_SIZE], vec![1, LINE_SIZE], client)?,
             med: GpuTensor::from_slice(&[T::zero()], vec![1], client)?,
             offsets: GpuTensor::from_slice(&[0u32], vec![1], client)?,
             ids: GpuTensor::from_slice(&[0u32], vec![1], client)?,
@@ -676,6 +676,10 @@ const PLANE_MID_HASH_SIZE: usize = 2048;
 /// ran faster at the same number of distances; on narrow and wide rows more
 /// queries won, so they get no reserve. Same rule as the MLX search.
 const PLANE_MID_MIN_SMEM_BYTES: usize = 11 * 1024;
+
+/// Floor on the beam slots the plane kernel rescores from f32 after an fp16
+/// walk.
+const PLANE_RERANK_MIN: usize = 32;
 
 /// Shared memory of [`cagra_beam_search_plane`] without its occupancy
 /// reserve: staged query, visited table, candidate list, parents and the
@@ -860,8 +864,8 @@ fn plane_merge_flagged<F: Float>(
 /// group. Every lane of the plane must call it.
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn plane_coop_dist<F: Float, N: Size>(
-    vectors: &Tensor<Vector<F, N>>,
+fn plane_coop_dist<F: Float, S: Float, N: Size>(
+    vectors: &Tensor<Vector<S, N>>,
     sq: &Shared<[F]>,
     valid: u32,
     node: u32,
@@ -881,10 +885,11 @@ fn plane_coop_dist<F: Float, N: Size>(
             let s_off = li * lanes;
             #[unroll]
             for l in 0..lanes {
+                let x = F::cast_from(lv.extract(l));
                 if use_cosine {
-                    acc += sq[s_off + l] * lv.extract(l);
+                    acc += sq[s_off + l] * x;
                 } else {
-                    let df = sq[s_off + l] - lv.extract(l);
+                    let df = sq[s_off + l] - x;
                     acc += df * df;
                 }
             }
@@ -903,8 +908,8 @@ fn plane_coop_dist<F: Float, N: Size>(
 
 /// Whole-row distance of one node to the staged query, on one lane.
 #[cube]
-fn row_dist<F: Float, N: Size>(
-    vectors: &Tensor<Vector<F, N>>,
+fn row_dist<F: Float, S: Float, N: Size>(
+    vectors: &Tensor<Vector<S, N>>,
     sq: &Shared<[F]>,
     id: u32,
     #[comptime] dim_lines: usize,
@@ -917,10 +922,11 @@ fn row_dist<F: Float, N: Size>(
         let lv = vectors[base + li];
         #[unroll]
         for l in 0..lanes {
+            let x = F::cast_from(lv.extract(l));
             if use_cosine {
-                acc += sq[li * lanes + l] * lv.extract(l);
+                acc += sq[li * lanes + l] * x;
             } else {
-                let df = sq[li * lanes + l] - lv.extract(l);
+                let df = sq[li * lanes + l] - x;
                 acc += df * df;
             }
         }
@@ -945,12 +951,18 @@ fn row_dist<F: Float, N: Size>(
 /// one leaf (right when its projection is above the partition median) and
 /// every leaf member goes into the beam like an entry.
 ///
+/// The walk reads `vectors`, whose element type `S` may be fp16 while the
+/// query stays `F`. With `rerank > 0` the first `rerank` beam slots are
+/// rescored from the `F` copy `exact` at the end and ranked again, so the
+/// returned distances and their order are exact.
+///
 /// Needs a cube that is exactly one plane: dispatch only when
 /// `plane_uniform(WORKGROUP_SIZE_X, ..)` holds.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-pub fn cagra_beam_search_plane<F: Float, N: Size>(
-    vectors: &Tensor<Vector<F, N>>,
+pub fn cagra_beam_search_plane<F: Float, S: Float, N: Size>(
+    vectors: &Tensor<Vector<S, N>>,
+    exact: &Tensor<Vector<F, N>>,
     graph: &Tensor<u32>,
     queries: &Tensor<Vector<F, N>>,
     entry_points: &Tensor<u32>,
@@ -975,6 +987,7 @@ pub fn cagra_beam_search_plane<F: Float, N: Size>(
     #[comptime] occ_words: usize,
     #[comptime] r_trees: usize,
     #[comptime] r_depth: usize,
+    #[comptime] rerank: usize,
 ) {
     let q_idx = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
     let n_queries = out_indices.shape(0usize) as u32;
@@ -1049,7 +1062,7 @@ pub fn cagra_beam_search_plane<F: Float, N: Size>(
             }
         }
         if ok == 1u32 {
-            d = row_dist::<F, N>(vectors, &sq, id, dim_lines, use_cosine);
+            d = row_dist::<F, S, N>(vectors, &sq, id, dim_lines, use_cosine);
         }
         hcount += plane_sum(ok);
         plane_merge_flagged::<F>(
@@ -1112,7 +1125,7 @@ pub fn cagra_beam_search_plane<F: Float, N: Size>(
                         valid = 1u32;
                         sid = cand[sc as usize];
                     }
-                    let d = plane_coop_dist::<F, N>(
+                    let d = plane_coop_dist::<F, S, N>(
                         vectors, &sq, valid, sid, sub, dim_lines, lpn, lpn_log2, use_cosine,
                     );
                     let mut ok = 0u32;
@@ -1211,7 +1224,7 @@ pub fn cagra_beam_search_plane<F: Float, N: Size>(
                 valid = 1u32;
                 sid = cand[sc as usize];
             }
-            let d = plane_coop_dist::<F, N>(
+            let d = plane_coop_dist::<F, S, N>(
                 vectors, &sq, valid, sid, sub, dim_lines, lpn, lpn_log2, use_cosine,
             );
             let worst = plane_shuffle(bd[bpl - 1], comptime!(((beam_width - 1) % 32) as u32));
@@ -1229,12 +1242,77 @@ pub fn cagra_beam_search_plane<F: Float, N: Size>(
     }
 
     let out_base = q_idx as usize * k_out as usize;
-    #[unroll]
-    for b in 0..bpl {
-        let slot = comptime!((b * 32) as u32) + lane;
-        if slot < k_out && slot < comptime!(beam_width as u32) {
-            out_indices[out_base + slot as usize] = bi[b];
-            out_dists[out_base + slot as usize] = bd[b];
+    if comptime!(rerank > 0) {
+        // Exact rescoring of the first `rerank` slots from `exact`, the rest
+        // pushed to the back, then a rank by (distance, slot) so the write
+        // needs no sort.
+        #[unroll]
+        for b in 0..bpl {
+            let mut nd = f_max;
+            let mut j = 0u32;
+            while j < npp {
+                let src = j * npp + grp;
+                let id = plane_shuffle(bi[b], src);
+                let mut ok = 0u32;
+                if comptime!((b * 32) as u32) + src < comptime!(rerank as u32) && id != sentinel {
+                    ok = 1u32;
+                }
+                let mut a = plane_coop_dist::<F, F, N>(
+                    exact, &sq, ok, id, sub, dim_lines, lpn, lpn_log2, use_cosine,
+                );
+                if ok == 0u32 {
+                    a = f_max;
+                }
+                let got = plane_shuffle(a, (lane % npp) * comptime!(lpn as u32));
+                if lane / npp == j {
+                    nd = got;
+                }
+                j += 1u32;
+            }
+            bd[b] = nd;
+        }
+        let mut rk = Array::<u32>::new(bpl);
+        #[unroll]
+        for b in 0..bpl {
+            rk[b] = 0u32;
+        }
+        #[unroll]
+        for b2 in 0..bpl {
+            let mut l2 = 0u32;
+            while l2 < 32u32 {
+                let d2 = plane_shuffle(bd[b2], l2);
+                let s2 = comptime!((b2 * 32) as u32) + l2;
+                #[unroll]
+                for b in 0..bpl {
+                    let s1 = comptime!((b * 32) as u32) + lane;
+                    let mut before = 0u32;
+                    if d2 < bd[b] {
+                        before = 1u32;
+                    }
+                    if d2 == bd[b] && s2 < s1 {
+                        before = 1u32;
+                    }
+                    rk[b] += before;
+                }
+                l2 += 1u32;
+            }
+        }
+        #[unroll]
+        for b in 0..bpl {
+            let slot = comptime!((b * 32) as u32) + lane;
+            if slot < comptime!(beam_width as u32) && rk[b] < k_out {
+                out_indices[out_base + rk[b] as usize] = bi[b];
+                out_dists[out_base + rk[b] as usize] = bd[b];
+            }
+        }
+    } else {
+        #[unroll]
+        for b in 0..bpl {
+            let slot = comptime!((b * 32) as u32) + lane;
+            if slot < k_out && slot < comptime!(beam_width as u32) {
+                out_indices[out_base + slot as usize] = bi[b];
+                out_dists[out_base + slot as usize] = bd[b];
+            }
         }
     }
     let mut s = comptime!(beam_width as u32) + lane;
@@ -1254,6 +1332,39 @@ pub fn cagra_beam_search_plane<F: Float, N: Size>(
 // Dispatch //
 //////////////
 
+/// fp16 copy of device rows for the beam search, when the device takes fp16
+/// and every value is in range.
+///
+/// ### Params
+///
+/// * `rows` - Padded device rows, unit-normalised under cosine
+/// * `shape` - `[n, dim_padded]`
+/// * `client` - GPU compute client
+///
+/// ### Returns
+///
+/// The fp16 tensor, or `None` when the device lacks fp16 or a value would
+/// overflow it
+pub(crate) fn upload_half_rows<T: CubeclFloat>(
+    rows: &[T],
+    shape: Vec<usize>,
+    client: &Client,
+) -> Result<Option<GpuTensor<half::f16>>, AnnSearchErrors> {
+    let f16_ok = client
+        .properties()
+        .supports_type(cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F16));
+    let max = half::f16::MAX.to_f32();
+    let in_range = rows.iter().all(|x| x.to_f32().is_some_and(|v| v.abs() <= max));
+    if !f16_ok || !in_range {
+        return Ok(None);
+    }
+    let h: Vec<half::f16> = rows
+        .iter()
+        .map(|x| half::f16::from_f32(x.to_f32().unwrap_or(0.0)))
+        .collect();
+    Ok(Some(GpuTensor::<half::f16>::from_slice(&h, shape, client)?))
+}
+
 /// Batch CAGRA beam search on GPU.
 ///
 /// Pads query vectors to the next multiple of LINE_SIZE, uploads them,
@@ -1267,6 +1378,9 @@ pub fn cagra_beam_search_plane<F: Float, N: Size>(
 /// * `dim` - Original (unpadded) query dimensionality
 /// * `vectors_gpu` - GPU-resident database vectors [n, dim_padded/LINE_SIZE],
 ///   unit-normalised under cosine
+/// * `vectors_half` - Optional fp16 copy of `vectors_gpu`. When given, the
+///   plane kernel walks on it and rescores the head of the beam from
+///   `vectors_gpu`; the serial fallback ignores it.
 /// * `graph_gpu` - GPU-resident CAGRA navigational graph [n, k_graph]
 /// * `n` - Number of vectors in the database
 /// * `k_graph` - Degree of the navigational graph
@@ -1291,6 +1405,7 @@ pub fn cagra_search_batch_gpu<T>(
     n_queries: usize,
     dim: usize,
     vectors_gpu: &GpuTensor<T>,
+    vectors_half: Option<&GpuTensor<half::f16>>,
     graph_gpu: &GpuTensor<u32>,
     n: usize,
     k_graph: usize,
@@ -1404,11 +1519,14 @@ where
             }
         };
         unsafe {
-            cagra_beam_search_plane::launch_unchecked::<T>(
+            macro_rules! launch_plane {
+                ($s:ty, $v:expr, $rr:expr) => {
+            cagra_beam_search_plane::launch_unchecked::<T, $s>(
                 client,
                 CubeCount::Static(cubes_x, cubes_y, 1),
                 CubeDim::new_2d(WORKGROUP_SIZE_X, 1),
                 line,
+                $v,
                 vectors_gpu.clone().into_tensor_arg(),
                 graph_gpu.clone().into_tensor_arg(),
                 queries_gpu.into_tensor_arg(),
@@ -1434,7 +1552,18 @@ where
                 occ_words.max(1),
                 r_trees,
                 r.depth,
-            );
+                $rr,
+            )
+                };
+            }
+            match vectors_half {
+                Some(h) => launch_plane!(
+                    half::f16,
+                    h.clone().into_tensor_arg(),
+                    width.min((2 * k_out).max(PLANE_RERANK_MIN))
+                ),
+                None => launch_plane!(T, vectors_gpu.clone().into_tensor_arg(), 0),
+            }
         }
     } else {
         unsafe {
@@ -1595,6 +1724,7 @@ mod tests {
             1,
             dim,
             &vectors_gpu,
+            None,
             &graph_gpu,
             n,
             k_graph,
@@ -1668,6 +1798,7 @@ mod tests {
             n_queries,
             dim,
             &vectors_gpu,
+            None,
             &graph_gpu,
             n,
             k_graph,

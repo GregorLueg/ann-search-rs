@@ -445,6 +445,7 @@ fn main() {
                         nq,
                         dim,
                         &v_gpu,
+                        None,
                         &g_gpu,
                         n,
                         g.degree,

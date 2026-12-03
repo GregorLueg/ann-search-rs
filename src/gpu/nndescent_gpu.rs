@@ -1851,6 +1851,11 @@ pub struct NNDescentGpu<T: AnnSearchFloat + CubeclFloat> {
     nav_graph_gpu: Option<GpuTensor<u32>>,
     /// GPU-resident vectors [n, dim_padded], unit-normalised under cosine
     vectors_gpu: Option<GpuTensor<T>>,
+    /// fp16 copy of the vectors the search walks on, if the device takes it
+    vectors_half: Option<GpuTensor<half::f16>>,
+    /// Whether `vectors_half` was attempted, so a device without fp16 does
+    /// not retry on every query
+    half_checked: bool,
     /// GPU-resident forest router, for routing queries on the device
     router_gpu: Option<RouterGpu<T>>,
 }
@@ -2137,6 +2142,8 @@ where
             converged,
             nav_graph_gpu,
             vectors_gpu,
+            vectors_half: None,
+            half_checked: false,
             router_gpu: None,
             _device: device,
         })
@@ -2203,6 +2210,7 @@ where
             n_queries,
             self.dim,
             self.vectors_gpu.as_ref().unwrap(),
+            self.vectors_half.as_ref(),
             self.nav_graph_gpu.as_ref().unwrap(),
             self.n,
             self.k,
@@ -2382,6 +2390,7 @@ where
             self.n,
             self.dim,
             self.vectors_gpu.as_ref().unwrap(),
+            self.vectors_half.as_ref(),
             self.nav_graph_gpu.as_ref().unwrap(),
             self.n,
             self.k,
@@ -2416,23 +2425,30 @@ where
         if self.router_gpu.is_none() {
             self.router_gpu = RouterGpu::new(&self.router, self.dim, &client)?;
         }
-        if self.nav_graph_gpu.is_some() {
+        if self.nav_graph_gpu.is_some() && self.half_checked {
             return Ok(());
         }
 
         let dim_padded = self.dim_padded;
-
-        let vectors_gpu = {
-            let rows = device_rows(
-                &self.vectors_flat,
-                self.n,
-                self.dim,
-                dim_padded,
-                self.metric,
-            );
-            GpuTensor::<T>::from_slice(&rows, vec![self.n, dim_padded], &client)?
-        };
-        self.vectors_gpu = Some(vectors_gpu);
+        let rows = device_rows(
+            &self.vectors_flat,
+            self.n,
+            self.dim,
+            dim_padded,
+            self.metric,
+        );
+        if !self.half_checked {
+            self.vectors_half = upload_half_rows(&rows, vec![self.n, dim_padded], &client)?;
+            self.half_checked = true;
+        }
+        if self.nav_graph_gpu.is_some() {
+            return Ok(());
+        }
+        self.vectors_gpu = Some(GpuTensor::<T>::from_slice(
+            &rows,
+            vec![self.n, dim_padded],
+            &client,
+        )?);
 
         self.nav_graph_gpu = Some(GpuTensor::<u32>::from_slice(
             &self.nav_graph,
