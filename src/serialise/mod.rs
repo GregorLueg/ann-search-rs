@@ -587,7 +587,8 @@ mod tests {
         use crate::quantised::hnsw_quantised::index::HnswSq8uIndex;
         use crate::quantised::{
             exhaustive_bf16::*, exhaustive_opq::*, exhaustive_pq::*, exhaustive_sq8::*,
-            ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, soar_opq::*, soar_pq::*,
+            ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, ivf_zoom_sq8::*, soar_opq::*,
+            soar_pq::*, zoom_sq_codec::*,
         };
 
         /// Subspaces for the product-quantised fixtures. `DIM` must be
@@ -778,6 +779,54 @@ mod tests {
             HnswSq8uIndex<f32>,
             |m| build_hnsw_sq8u_index(m, 8, 32, "euclidean", 1, None, Verbosity::Quiet).unwrap(),
             |i, q| unwrap_knn(query_hnsw_sq8u_index(q, i, K, 32, true, Verbosity::Quiet))
+        );
+
+        round_trip!(
+            test_round_trip_ivf_zoom_sq8,
+            IvfZoomSq8Index<f32>,
+            |m| build_ivf_zoom_sq8_index(
+                m,
+                Some(NLIST),
+                None,
+                "euclidean",
+                1,
+                None,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_ivf_zoom_sq8_index(
+                q,
+                i,
+                K,
+                Some(NLIST),
+                true,
+                Verbosity::Quiet
+            ))
+        );
+
+        round_trip!(
+            test_round_trip_hnsw_zoom_sq8,
+            HnswZoomSqIndex<f32>,
+            |m| build_hnsw_zoom_sq_index(
+                m,
+                8,
+                32,
+                "euclidean",
+                Some(NLIST),
+                None,
+                false,
+                1,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_hnsw_zoom_sq_index(
+                q,
+                i,
+                K,
+                32,
+                true,
+                Verbosity::Quiet
+            ))
         );
     }
 
@@ -2103,6 +2152,27 @@ mod tests {
             .0
     );
 
+    #[cfg(feature = "quantised")]
+    self_round_trip!(
+        test_self_round_trip_hnsw_zoom_sq8,
+        crate::quantised::zoom_sq_codec::HnswZoomSqIndex<f32>,
+        |m| build_hnsw_zoom_sq_index(
+            m,
+            8,
+            32,
+            "euclidean",
+            None,
+            None,
+            false,
+            1,
+            Verbosity::Quiet
+        )
+        .unwrap(),
+        |i| query_hnsw_zoom_sq_self(i, K, 32, false, Verbosity::Quiet)
+            .unwrap()
+            .0
+    );
+
     /// Two indices sharing a `KIND` would cross-load straight past the header
     /// check, so the tags have to stay distinct.
     #[test]
@@ -2129,11 +2199,14 @@ mod tests {
             use crate::quantised::hnsw_quantised::index::HnswSq8uIndex;
             use crate::quantised::{
                 exhaustive_bf16::*, exhaustive_opq::*, exhaustive_pq::*, exhaustive_sq8::*,
-                ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, soar_opq::*, soar_pq::*,
+                ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, ivf_zoom_sq8::*, soar_opq::*,
+                soar_pq::*, zoom_sq_codec::*,
             };
 
             kinds.extend([
                 <HnswSq8uIndex<f32> as IndexIo>::KIND,
+                <HnswZoomSqIndex<f32> as IndexIo>::KIND,
+                <IvfZoomSq8Index<f32> as IndexIo>::KIND,
                 <SoarPqIndex<f32> as IndexIo>::KIND,
                 <SoarOpqIndex<f32> as IndexIo>::KIND,
                 <ExhaustiveIndexBf16<f32> as IndexIo>::KIND,

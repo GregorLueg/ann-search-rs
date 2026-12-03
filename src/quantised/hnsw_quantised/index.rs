@@ -19,8 +19,8 @@ use crate::quantised::sq8u_codec::*;
 use crate::quantised::uniform_quant::*;
 use crate::utils::graph_utils::*;
 use crate::utils::heap_structs::BoundedMaxHeap;
-use crate::utils::{pack_knn_results, prefetch_read};
 use crate::utils::verbosity::{BuildLog, QueryProgress};
+use crate::utils::{pack_knn_results, prefetch_read};
 
 ////////////////////////
 // HnswQuantisedIndex //
@@ -177,7 +177,26 @@ where
         ef_search: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         let encoded = self.codec.encode_query(query)?;
+        Ok(self.query_encoded(&encoded, k, ef_search))
+    }
 
+    /// Walk the graph for a prepared query.
+    ///
+    /// ### Params
+    ///
+    /// * `encoded` - Prepared query state
+    /// * `k` - Number of neighbours to return
+    /// * `ef_search` - Beam width
+    ///
+    /// ### Returns
+    ///
+    /// Tuple of `(indices, distances)`, nearest first
+    fn query_encoded(
+        &self,
+        encoded: &C::Query,
+        k: usize,
+        ef_search: usize,
+    ) -> (Vec<usize>, Vec<T>) {
         T::with_search_state(|state| {
             state.reset(self.n);
             let ef = ef_search.max(k).max(1);
@@ -185,23 +204,23 @@ where
             if self.codec.two_tier() {
                 let entry = self
                     .hierarchy
-                    .descend(|id| OrderedFloat(self.codec.score_coarse(&encoded, id).0));
+                    .descend(|id| OrderedFloat(self.codec.score_coarse(encoded, id).0));
                 let mut top = BoundedMaxHeap::new(k.max(1));
-                self.search_base_layer_two_tier(&encoded, entry, ef, &mut top, state);
+                self.search_base_layer_two_tier(encoded, entry, ef, &mut top, state);
                 top.sort();
                 let distances = top
                     .dists()
                     .iter()
                     .map(|&d| self.codec.finalise(d))
                     .collect();
-                return Ok((top.ids().to_vec(), distances));
+                return (top.ids().to_vec(), distances);
             }
 
             let entry = self
                 .hierarchy
-                .descend(|id| OrderedFloat(self.codec.score(&encoded, id)));
+                .descend(|id| OrderedFloat(self.codec.score(encoded, id)));
 
-            self.search_base_layer(&encoded, entry, ef, state);
+            self.search_base_layer(encoded, entry, ef, state);
 
             state.results.sort();
             let (dists, ids) = (state.results.dists(), state.results.ids());
@@ -213,7 +232,7 @@ where
                 .map(|&d| self.codec.finalise(d))
                 .collect();
 
-            Ok((indices, distances))
+            (indices, distances)
         })
     }
 
@@ -524,6 +543,9 @@ where
         k: usize,
         ef_search: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
+        if let Some(encoded) = self.codec.encode_stored(id) {
+            return Ok(self.query_encoded(&encoded, k, ef_search));
+        }
         T::with_search_state(|state| {
             state.reset(self.n);
 

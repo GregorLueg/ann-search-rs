@@ -204,6 +204,10 @@ name = "gridsearch_hnsw_quantised"
 required-features = ["quantised"]
 
 [[example]]
+name = "gridsearch_zoom_sq"
+required-features = ["quantised"]
+
+[[example]]
 name = "gridsearch_bf16"
 required-features = ["quantised"]
 

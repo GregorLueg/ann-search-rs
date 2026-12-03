@@ -107,8 +107,8 @@ use crate::mlx::{cagra_mlx::*, exhaustive_mlx::*};
 #[cfg(feature = "quantised")]
 use crate::quantised::{
     exhaustive_bf16::*, exhaustive_opq::*, exhaustive_pq::*, exhaustive_sq8::*,
-    hnsw_quantised::index::*, ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, soar_opq::*,
-    soar_pq::*, uniform_quant::UniformQuantParams,
+    hnsw_quantised::index::*, ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, ivf_zoom_sq8::*,
+    soar_opq::*, soar_pq::*, uniform_quant::UniformQuantParams, zoom_sq_codec::*,
 };
 
 ////////////
@@ -2752,6 +2752,132 @@ where
     Ok(index.generate_knn(k, nprobe, return_dist, verbosity))
 }
 
+/////////////////
+// IVF-ZoomSQ8 //
+/////////////////
+
+#[cfg(feature = "quantised")]
+/// Build an IVF index with cell-residual 8-bit codes (ZoomSQ8)
+///
+/// Every vector is stored as a signed 8-bit code of its residual to the cell
+/// centroid, on a grid with one step size per cell. Vectors that do not fit
+/// their cell's grid are kept exactly rather than clipped.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `nlist` - Optional number of cells. Defaults to `sqrt(n)`.
+/// * `k_means_params` - Optional k-means training parameters, see
+///   [KMeansTrainingParams].
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `seed` - Random seed for reproducibility
+/// * `step_trim` - Fraction of each cell's pooled `|residual|` values allowed
+///   past the code range, `None` for the default 1e-4. Larger values give a
+///   finer grid and more exactly stored escapes.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The `IvfZoomSq8Index`, or an error on an unsupported metric, invalid
+/// `step_trim` or a k-means failure.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ivf_zoom_sq8_index<T>(
+    mat: impl AnnMatrix<T>,
+    nlist: Option<usize>,
+    k_means_params: Option<KMeansTrainingParams>,
+    dist_metric: &str,
+    seed: usize,
+    step_trim: Option<f64>,
+    verbosity: Verbosity,
+) -> Result<IvfZoomSq8Index<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+
+    IvfZoomSq8Index::build(
+        mat,
+        nlist,
+        metric,
+        k_means_params,
+        seed,
+        step_trim,
+        verbosity,
+    )
+}
+
+#[cfg(feature = "quantised")]
+/// Query a given IVF-ZoomSQ8 index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built IVF-ZoomSQ8 index
+/// * `k` - Number of neighbours to return
+/// * `nprobe` - Number of cells to search (defaults to sqrt(nlist), capped at
+///   nlist)
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_ivf_zoom_sq8_index<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &IvfZoomSq8Index<T>,
+    k: usize,
+    nprobe: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat,
+{
+    let (queries, nq, dim) = query_mat.into_row_major();
+
+    query_parallel("IVF-ZoomSQ8 index", nq, return_dist, verbosity, |i| {
+        index.query(&queries[i * dim..(i + 1) * dim], k, nprobe)
+    })
+}
+
+#[cfg(feature = "quantised")]
+/// Self query a given IVF-ZoomSQ8 index
+///
+/// Generates the full kNN graph over the stored vectors.
+///
+/// ### Params
+///
+/// * `index` - Reference to the built IVF-ZoomSQ8 index
+/// * `k` - Number of neighbours to return
+/// * `nprobe` - Number of cells to search (defaults to sqrt(nlist), capped at
+///   nlist)
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_ivf_zoom_sq8_self<T>(
+    index: &IvfZoomSq8Index<T>,
+    k: usize,
+    nprobe: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat,
+{
+    Ok(index.generate_knn(k, nprobe, return_dist, verbosity))
+}
+
 ////////////////
 // HNSW-SQ8U //
 ////////////////
@@ -2875,6 +3001,136 @@ where
 /// A tuple of `(knn_indices, optional distances)`
 pub fn query_hnsw_sq8u_self<T>(
     index: &HnswSq8uIndex<T>,
+    k: usize,
+    ef_search: usize,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    index.generate_knn(k, ef_search, return_dist, verbosity)
+}
+
+//////////////////
+// HNSW-ZoomSQ8 //
+//////////////////
+
+#[cfg(feature = "quantised")]
+/// Build an HNSW index over cell-residual 8-bit codes (ZoomSQ8)
+///
+/// The graph is linked on exact distances, then the float vectors are
+/// dropped. Every vertex is stored as a signed 8-bit code of its residual to
+/// its k-means cell centroid, on one step size per cell; vertices that do not
+/// fit their cell's grid are kept exactly.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. See [`AnnMatrix`].
+/// * `m` - Base connectivity parameter. Layer 0 gets `2 * m` slots
+/// * `ef_construction` - Beam width during construction
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `nlist` - Number of cells for the codes, `None` for `sqrt(n)`
+/// * `step_trim` - Fraction of each cell's pooled `|residual|` values allowed
+///   past the code range, `None` for the default 1e-4
+/// * `int_query` - Score on the query rounded to `i16` instead of the float
+///   query
+/// * `seed` - Random seed for reproducibility
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The `HnswZoomSqIndex`, or an error on an unsupported metric, invalid
+/// `step_trim` or a k-means failure.
+#[allow(clippy::too_many_arguments)]
+pub fn build_hnsw_zoom_sq_index<T>(
+    mat: impl AnnMatrix<T>,
+    m: usize,
+    ef_construction: usize,
+    dist_metric: &str,
+    nlist: Option<usize>,
+    step_trim: Option<f64>,
+    int_query: bool,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<HnswZoomSqIndex<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+
+    HnswZoomSqIndex::build_zoom_sq(
+        mat,
+        m,
+        ef_construction,
+        metric,
+        nlist,
+        step_trim,
+        int_query,
+        None,
+        seed,
+        verbosity,
+    )
+}
+
+#[cfg(feature = "quantised")]
+/// Query a given HNSW-ZoomSQ8 index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built HNSW-ZoomSQ8 index
+/// * `k` - Number of neighbours to return
+/// * `ef_search` - Size of candidate list during search
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_hnsw_zoom_sq_index<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &HnswZoomSqIndex<T>,
+    k: usize,
+    ef_search: usize,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let (queries, nq, dim) = query_mat.into_row_major();
+
+    query_parallel("HNSW-ZoomSQ8 index", nq, return_dist, verbosity, |i| {
+        index.query(&queries[i * dim..(i + 1) * dim], k, ef_search)
+    })
+}
+
+#[cfg(feature = "quantised")]
+/// Self query the HNSW-ZoomSQ8 index
+///
+/// Generates the full kNN graph. Each stored vertex is reconstructed and
+/// walked as a query.
+///
+/// ### Params
+///
+/// * `index` - Reference to the built HNSW-ZoomSQ8 index
+/// * `k` - Number of neighbours to return
+/// * `ef_search` - Size of candidate list during search
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_hnsw_zoom_sq_self<T>(
+    index: &HnswZoomSqIndex<T>,
     k: usize,
     ef_search: usize,
     return_dist: bool,

@@ -116,6 +116,24 @@ where
         false
     }
 
+    /// Prepare a stored vector as a query for the self-kNN walk.
+    ///
+    /// A codec whose asymmetric [`Self::score`] is cheaper than its
+    /// [`Self::score_sym`] returns the stored vector's query state here, and
+    /// the self-query walks on `score` instead. `None`, the default, keeps the
+    /// walk on `score_sym`.
+    ///
+    /// ### Params
+    ///
+    /// * `id` - Index of the stored vector
+    ///
+    /// ### Returns
+    ///
+    /// The query state, or `None` to use the symmetric score
+    fn encode_stored(&self, _id: usize) -> Option<Self::Query> {
+        None
+    }
+
     /// Score between two stored vectors. Smaller is nearer.
     ///
     /// This is the construction-time distance, so the graph is built in the

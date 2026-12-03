@@ -260,6 +260,24 @@ METHODS: dict[str, Method] = {
         "HnswIndex", "ef_search", [16, 32, 64, 128], m=16, ef_construction=100
     ),
     "ann_search:ivf": ann_search_sweep("IvfIndex", "nprobe", [4, 8, 16, 32]),
+    "ann_search:ivf_sq8": ann_search_sweep("IvfSq8Index", "nprobe", [4, 8, 16, 32]),
+    "ann_search:ivf_zoom_sq8": ann_search_sweep(
+        "IvfZoomSq8Index", "nprobe", [4, 8, 16, 32]
+    ),
+    "ann_search:hnsw_sq8u": ann_search_sweep(
+        "HnswSq8uIndex", "ef_search", [16, 32, 64, 128], m=16, ef_construction=100
+    ),
+    "ann_search:hnsw_zoom_sq8": ann_search_sweep(
+        "HnswZoomSqIndex", "ef_search", [16, 32, 64, 128], m=16, ef_construction=100
+    ),
+    "ann_search:hnsw_zoom_sq8_i16": ann_search_sweep(
+        "HnswZoomSqIndex",
+        "ef_search",
+        [16, 32, 64, 128],
+        m=16,
+        ef_construction=100,
+        int_query=True,
+    ),
     "ann_search:pipnn": ann_search_sweep("PipnnIndex", "ef_search", [16, 32, 64, 128]),
     "ann_search:nndescent": ann_search_extract(
         "NNDescentIndex", [15, 30], "n_neighbors"

@@ -71,10 +71,12 @@ mod exhaustive_opq;
 mod exhaustive_pq;
 mod exhaustive_sq8;
 mod hnsw_sq8u;
+mod hnsw_zoom_sq;
 mod ivf_bf16;
 mod ivf_opq;
 mod ivf_pq;
 mod ivf_sq8;
+mod ivf_zoom_sq8;
 mod soar_opq;
 mod soar_pq;
 
@@ -172,10 +174,12 @@ fn _ann_search(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<exhaustive_pq::PyExhaustivePq>()?;
     m.add_class::<exhaustive_sq8::PyExhaustiveSq8>()?;
     m.add_class::<hnsw_sq8u::PyHnswSq8u>()?;
+    m.add_class::<hnsw_zoom_sq::PyHnswZoomSq>()?;
     m.add_class::<ivf_bf16::PyIvfBf16>()?;
     m.add_class::<ivf_opq::PyIvfOpq>()?;
     m.add_class::<ivf_pq::PyIvfPq>()?;
     m.add_class::<ivf_sq8::PyIvfSq8>()?;
+    m.add_class::<ivf_zoom_sq8::PyIvfZoomSq8>()?;
     m.add_class::<soar_opq::PySoarOpq>()?;
     m.add_class::<soar_pq::PySoarPq>()?;
 
