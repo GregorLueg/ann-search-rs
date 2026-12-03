@@ -17,6 +17,10 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
 **Features**
 
+- SAQ quantisation (`binary`): exhaustive, IVF and HNSW indices
+  (`build_exhaustive_index_saq()`, `build_ivf_index_saq()`,
+  `build_hnsw_saq_index()`, the last also needs `quantised`) with
+  `SaqParams`. Exhaustive and IVF can re-rank from the vector store.
 - PiPNN on wgpu and MLX: `build_pipnn_index_gpu()` / `_mlx()`, with
   `query_pipnn_index_gpu()` / `_mlx()` and the `_self` variants. CPU build,
   CAGRA beam search on the device.

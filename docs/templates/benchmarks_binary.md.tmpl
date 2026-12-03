@@ -39,6 +39,12 @@ For TurboQuantisation
 cargo run --example gridsearch_tq --release --features binary -- --dim 512 --n-samples 50000 --data embedding
 ```
 
+For SAQ, whose example also covers its graph index and so needs both flags:
+
+```bash
+cargo run --example gridsearch_saq --release --features binary,quantised -- --dim 512 --n-samples 50000 --data embedding
+```
+
 As with the other benchmarks: index build, query against a 10% subsample with
 noise added, and full self-kNN generation, plus the in-memory index size. These
 runs use `"correlated"`, `"lowrank"` and `"embedding"` at higher dimensionality
@@ -58,6 +64,7 @@ footing.
   - [Quantised graph](#quantised-graph-qg)
   - [HNSW-RaBitQ](#hnsw-rabitq)
 - [TurboQuant](#turboquant-ivf-and-exhaustive)
+- [SAQ](#saq-exhaustive-ivf-and-hnsw-saq)
 
 ### <u>Binary (IVF and exhaustive)</u>
 
@@ -650,6 +657,146 @@ for strongly clustered data.
 <!-- BENCH:turboquant:euclidean:embedding:768:50000 -->
 </code></pre>
 </details>
+
+### <u>SAQ (exhaustive, IVF and HNSW-SAQ)</u>
+
+[SAQ](https://arxiv.org/abs/2509.12086) (Li et al., SIGMOD 2026) rotates the
+data into its principal components, splits them into contiguous segments and
+gives each segment its own code width, planned by a dynamic programme over the
+per-dimension variance: more bits for the leading components, fewer or none
+for the tail. Each segment is randomly rotated and coded with CAQ, a uniform
+scalar grid whose codes are then nudged one level at a time to maximise the
+cosine between the vector and its reconstruction. The bit budget is an
+*average* per dimension, so `bits = 4` on a 512-dim vector is 256 bytes of
+codes however the plan splits them.
+
+All three indices run from one example:
+
+```bash
+cargo run --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 512
+```
+
+- **Exhaustive-SAQ** codes every vector against the PCA mean and scans all of
+  them, block by block: a variance-only lower bound, then a one-bit fast-scan
+  estimate, then the full-width estimate, each stage dropping what cannot beat
+  the current `k`-th distance.
+- **IVF-SAQ** codes the residual to the nearest k-means centroid and runs the
+  same scan over the probed cells only.
+- **HNSW-SAQ** links an HNSW graph on exact distances and then drops the float
+  vectors, like HNSW-RaBitQ. Each vertex keeps its residual to one of `nlist`
+  k-means centroids as a single contiguous row of codes, so a graph step reads
+  one row.
+
+The exhaustive and IVF indices keep an optional `VecStore` for re-ranking;
+HNSW-SAQ answers from the codes alone. Euclidean and cosine only, no
+Manhattan.
+
+**Tunable parameters:**
+
+- *bits (b)*: Average bits per dimension, `(0, 13]`. The grid runs `2`, `4`
+  and `8`.
+- *rerank_factor (rf)*: Exhaustive and IVF only. Re-rank the best `rf * k`
+  estimates on exact distances from the `VecStore`; `rf0` is the estimate
+  alone.
+- *nlist (nl)* and *nprobe (np)*: IVF only. `nlist` is `sqrt(n)`; `nprobe`
+  runs `sqrt(nlist)`, `sqrt(2 * nlist)` and `5%` of `nlist`.
+- *m* and *ef_search (ef)*: HNSW-SAQ only, as for HNSW-RaBitQ. `m` runs `16`
+  and `32`, `ef_construction` is fixed at `200`, `ef_search` runs `k`, `2k`,
+  `4k` and `8k`. The codes are taken against `sqrt(n)` centroids.
+
+Self queries re-rank with `rf = 10` for the exhaustive and IVF indices and run
+at `ef_search = 4k` for HNSW-SAQ.
+
+#### Correlated data
+
+<details>
+<summary><b>Correlated data - 256 dimensions</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:saq:euclidean:correlated:256:50000 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Correlated data - 512 dimensions</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:saq:euclidean:correlated:512:50000 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Correlated data - 768 dimensions</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:saq:euclidean:correlated:768:50000 -->
+</code></pre>
+</details>
+
+#### Lowrank data
+
+<details>
+<summary><b>Lowrank data - 256 dimensions</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:saq:euclidean:lowrank:256:50000 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Lowrank data - 512 dimensions</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:saq:euclidean:lowrank:512:50000 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Lowrank data - 768 dimensions</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:saq:euclidean:lowrank:768:50000 -->
+</code></pre>
+</details>
+
+#### Cell embeddings data
+
+<details>
+<summary><b>Cell embedding data - 256 dimensions</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:saq:euclidean:embedding:256:50000 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Cell embedding data - 512 dimensions</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:saq:euclidean:embedding:512:50000 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Cell embedding data - 768 dimensions</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:saq:euclidean:embedding:768:50000 -->
+</code></pre>
+</details>
+
 
 ### Runtime info
 

@@ -27,7 +27,7 @@ the [CHANGELOG](https://github.com/GregorLueg/ann-search-rs/blob/main/CHANGELOG.
 | Graphs | HNSW, NN-Descent, Vamana, NSG, RNN-Descent, PiPNN | default |
 | Clustered | IVF, SOAR | default |
 | Quantised | BF16, SQ8 (exhaustive, IVF, HNSW), PQ, OPQ, SOAR-PQ, SOAR-OPQ | `quantised` |
-| Binary | Bitwise (SimHash, PCA hashing, sign), RaBitQ (exhaustive, IVF, HNSW), TurboQuant, Quantised Graph | `binary` |
+| Binary | Bitwise (SimHash, PCA hashing, sign), RaBitQ (exhaustive, IVF, HNSW), SAQ (exhaustive, IVF, HNSW), TurboQuant, Quantised Graph | `binary` |
 | GPU (wgpu) | Exhaustive, IVF, CAGRA-style, NN-Descent and clustered NN-Descent kNN graphs | `gpu` |
 | GPU (MLX) | Exhaustive, IVF, CAGRA-style, NN-Descent | `mlx`, experimental |
 
@@ -39,6 +39,12 @@ cannot rule out are re-scored on that instead. With a store,
 `rerank_factor: None` reads exact distances only for candidates whose error
 bound still overlaps the current k-th distance; `Some(f)` keeps the fixed
 `k * f` shortlist.
+
+SAQ (Li et al., SIGMOD 2026) spends an average bit budget per dimension
+unevenly: the data are rotated into their principal components, and a
+dynamic programme gives the high-variance segments wider codes than the
+tail. Exhaustive and IVF SAQ re-rank from the same optional store; the HNSW
+variant needs `quantised` as well and answers from the codes alone.
 
 Every IVF-family index (CPU, wgpu, MLX) trains its cells with e-means by
 default (Bessa et al., 2026); `KMeansAlgorithm::Lloyd` in

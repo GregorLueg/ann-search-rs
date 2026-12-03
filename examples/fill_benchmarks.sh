@@ -349,6 +349,18 @@ case "$KIND" in
             "turboquant:euclidean:correlated:768:50000|cargo run --example gridsearch_tq --release --features binary -- --data correlated --n-samples 50000 --dim 768"
             "turboquant:euclidean:lowrank:768:50000|cargo run --example gridsearch_tq --release --features binary -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 128"
             "turboquant:euclidean:embedding:768:50000|cargo run --example gridsearch_tq --release --features binary -- --data embedding --n-samples 50000 --dim 768"
+
+            "saq:euclidean:correlated:256:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 256"
+            "saq:euclidean:lowrank:256:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
+            "saq:euclidean:embedding:256:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 256"
+
+            "saq:euclidean:correlated:512:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 512"
+            "saq:euclidean:lowrank:512:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
+            "saq:euclidean:embedding:512:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 512"
+
+            "saq:euclidean:correlated:768:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 768"
+            "saq:euclidean:lowrank:768:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 128"
+            "saq:euclidean:embedding:768:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 768"
         )
         ;;
     quantised)
