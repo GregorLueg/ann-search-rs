@@ -2980,6 +2980,10 @@ macro_rules! impl_nndescent_query {
                                         }
                                     };
                                 let mut bound = bound_of(&results);
+                                let mut pending: Vec<usize> = Vec::with_capacity(self.k);
+                                let line_elems = 64 / std::mem::size_of::<$float>();
+                                let row_lines = self.dim.div_ceil(line_elems);
+                                let prefetch_lines = if row_lines <= 16 { row_lines } else { 8 };
 
                                 while let Some(Reverse((OrderedFloat(curr_dist), curr_idx))) =
                                     candidates.pop()
@@ -2988,27 +2992,37 @@ macro_rules! impl_nndescent_query {
                                         break;
                                     }
                                     // Every unvisited neighbour is scored, so
-                                    // scoring them four at a time changes no
-                                    // result; it overlaps the four row loads.
+                                    // gathering them first and scoring four at
+                                    // a time changes no result. Prefetching
+                                    // every gathered row (and the next node's
+                                    // adjacency) puts all their loads in flight
+                                    // at once. Rows past 16 lines only get the
+                                    // first 8: the hardware prefetcher streams
+                                    // the rest, and whole long rows were slower.
+                                    if let Some(Reverse((_, next))) = candidates.peek() {
+                                        prefetch_read(self.query_graph[*next * self.k..].as_ptr());
+                                    }
                                     let nbrs = self.graph_neighbours(curr_idx);
-                                    let mut pos = 0;
-                                    loop {
+                                    pending.clear();
+                                    for &nbr in nbrs {
+                                        let nbr_idx = nbr as usize;
+                                        if nbr_idx == SENTINEL_PID || visited.contains(nbr_idx) {
+                                            continue;
+                                        }
+                                        visited.insert(nbr_idx);
+                                        let row = &self.vectors_flat
+                                            [nbr_idx * self.dim..(nbr_idx + 1) * self.dim];
+                                        for line in row.chunks(line_elems).take(prefetch_lines) {
+                                            prefetch_read(line.as_ptr());
+                                        }
+                                        pending.push(nbr_idx);
+                                    }
+                                    let mut r = 0;
+                                    while r < pending.len() {
+                                        let n_ids = (pending.len() - r).min(4);
                                         let mut ids = [0usize; 4];
-                                        let mut n_ids = 0;
-                                        while n_ids < 4 && pos < nbrs.len() {
-                                            let nbr_idx = nbrs[pos] as usize;
-                                            pos += 1;
-                                            if nbr_idx == SENTINEL_PID || visited.contains(nbr_idx)
-                                            {
-                                                continue;
-                                            }
-                                            visited.insert(nbr_idx);
-                                            ids[n_ids] = nbr_idx;
-                                            n_ids += 1;
-                                        }
-                                        if n_ids == 0 {
-                                            break;
-                                        }
+                                        ids[..n_ids].copy_from_slice(&pending[r..r + n_ids]);
+                                        r += n_ids;
                                         let ds = if n_ids == 4 {
                                             dist4(ids)
                                         } else {
