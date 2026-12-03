@@ -2884,16 +2884,31 @@ macro_rules! impl_nndescent_query {
                 k: usize,
                 epsilon: $float,
             ) -> Result<(Vec<usize>, Vec<$float>), AnnSearchErrors> {
+                let dist4 = |ids: [usize; 4]| {
+                    self.query_distances_4_gathered(query_vec, ids, query_norm, self.metric)
+                };
                 Ok(match self.metric {
-                    Dist::SquaredEuclidean => self.search(query_vec, k, epsilon, |i| {
-                        self.euclidean_distance_to_query(i, query_vec)
-                    }),
-                    Dist::Manhattan => self.search(query_vec, k, epsilon, |i| {
-                        self.manhattan_distance_to_query(i, query_vec)
-                    }),
-                    Dist::Cosine => self.search(query_vec, k, epsilon, |i| {
-                        self.cosine_distance_to_query(i, query_vec, query_norm)
-                    }),
+                    Dist::SquaredEuclidean => self.search(
+                        query_vec,
+                        k,
+                        epsilon,
+                        |i| self.euclidean_distance_to_query(i, query_vec),
+                        dist4,
+                    ),
+                    Dist::Manhattan => self.search(
+                        query_vec,
+                        k,
+                        epsilon,
+                        |i| self.manhattan_distance_to_query(i, query_vec),
+                        dist4,
+                    ),
+                    Dist::Cosine => self.search(
+                        query_vec,
+                        k,
+                        epsilon,
+                        |i| self.cosine_distance_to_query(i, query_vec, query_norm),
+                        dist4,
+                    ),
                 })
             }
         }
@@ -2914,6 +2929,7 @@ macro_rules! impl_nndescent_query {
             /// * `k` - Number of neighbours to return, at least 1
             /// * `epsilon` - Search bound relaxation, non-negative
             /// * `dist` - Distance from the query to an indexed vector
+            /// * `dist4` - The same for four gathered vectors at once
             ///
             /// ### Returns
             ///
@@ -2925,6 +2941,7 @@ macro_rules! impl_nndescent_query {
                 k: usize,
                 epsilon: $float,
                 dist: impl Fn(usize) -> $float,
+                dist4: impl Fn([usize; 4]) -> [$float; 4],
             ) -> (Vec<usize>, Vec<$float>) {
                 QUERY_VISITED.with(|visited_cell| {
                     $cand_tls.with(|cand_cell| {
@@ -2970,22 +2987,50 @@ macro_rules! impl_nndescent_query {
                                     if curr_dist >= bound {
                                         break;
                                     }
-                                    for &nbr in self.graph_neighbours(curr_idx) {
-                                        let nbr_idx = nbr as usize;
-                                        if nbr_idx == SENTINEL_PID || visited.contains(nbr_idx) {
-                                            continue;
-                                        }
-                                        visited.insert(nbr_idx);
-                                        let d = dist(nbr_idx);
-                                        if d < bound {
-                                            if results.len() < k {
-                                                results.push((OrderedFloat(d), nbr_idx));
-                                            } else if d < results.peek().unwrap().0 .0 {
-                                                results.pop();
-                                                results.push((OrderedFloat(d), nbr_idx));
+                                    // Every unvisited neighbour is scored, so
+                                    // scoring them four at a time changes no
+                                    // result; it overlaps the four row loads.
+                                    let nbrs = self.graph_neighbours(curr_idx);
+                                    let mut pos = 0;
+                                    loop {
+                                        let mut ids = [0usize; 4];
+                                        let mut n_ids = 0;
+                                        while n_ids < 4 && pos < nbrs.len() {
+                                            let nbr_idx = nbrs[pos] as usize;
+                                            pos += 1;
+                                            if nbr_idx == SENTINEL_PID || visited.contains(nbr_idx)
+                                            {
+                                                continue;
                                             }
-                                            candidates.push(Reverse((OrderedFloat(d), nbr_idx)));
-                                            bound = bound_of(&results);
+                                            visited.insert(nbr_idx);
+                                            ids[n_ids] = nbr_idx;
+                                            n_ids += 1;
+                                        }
+                                        if n_ids == 0 {
+                                            break;
+                                        }
+                                        let ds = if n_ids == 4 {
+                                            dist4(ids)
+                                        } else {
+                                            let mut ds = [0.0; 4];
+                                            for t in 0..n_ids {
+                                                ds[t] = dist(ids[t]);
+                                            }
+                                            ds
+                                        };
+                                        for t in 0..n_ids {
+                                            let (d, nbr_idx) = (ds[t], ids[t]);
+                                            if d < bound {
+                                                if results.len() < k {
+                                                    results.push((OrderedFloat(d), nbr_idx));
+                                                } else if d < results.peek().unwrap().0 .0 {
+                                                    results.pop();
+                                                    results.push((OrderedFloat(d), nbr_idx));
+                                                }
+                                                candidates
+                                                    .push(Reverse((OrderedFloat(d), nbr_idx)));
+                                                bound = bound_of(&results);
+                                            }
                                         }
                                     }
                                 }
