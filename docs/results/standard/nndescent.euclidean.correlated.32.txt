@@ -1,29 +1,29 @@
-ann-search-rs 0.12.2 (commit v0.12.2-23-g8e59906-dirty), run on 2026-11-13
+ann-search-rs 0.14.0 (commit py-v0.7.2-20-g14eab34), run on 2026-12-03
 =====================================================================================================================================================
 Benchmark: 150k samples, 32D
 =====================================================================================================================================================
 Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
 -----------------------------------------------------------------------------------------------------------------------------------------------------
-Exhaustive (query)                                        11.27       634.25       645.51       1.0000          1.0000            1.0000        18.31
-Exhaustive (self)                                         11.27     6_435.57     6_446.84       1.0000          1.0000            1.0000        18.31
-NNDescent-k:auto-nt4-s:auto-dp0 (query)                1_448.23        46.34     1_494.57       0.9985          1.0001            1.0000        74.61
-NNDescent-k:auto-nt4-dp0 (self)                        1_448.23       414.42     1_862.65       1.0000          1.0000            1.0000        74.61
-NNDescent-k:auto-nt4-dp0 (extract)                     1_448.23         4.16     1_452.38       0.9999          1.0000            1.0000        74.61
-NNDescent-k:auto-nt8-s:auto-dp0 (query)                1_288.63        44.21     1_332.84       0.9985          1.0001            1.0000        79.42
-NNDescent-k:auto-nt8-dp0 (self)                        1_288.63       417.12     1_705.75       1.0000          1.0000            1.0000        79.42
-NNDescent-k:auto-nt8-dp0 (extract)                     1_288.63         2.80     1_291.44       0.9999          1.0000            1.0000        79.42
-NNDescent-k:auto-nt:auto-s75-dp0 (query)               1_168.66        60.88     1_229.54       0.9992          1.0001            1.0000        98.62
-NNDescent-k:auto-nt:auto-s100-dp0 (query)              1_168.66        76.59     1_245.25       0.9995          1.0000            1.0000        98.62
-NNDescent-k:auto-nt:auto-s:auto-dp0 (query)            1_168.66        43.67     1_212.33       0.9985          1.0001            1.0000        98.62
-NNDescent-k:auto-nt:auto-dp0 (self)                    1_168.66       407.09     1_575.76       1.0000          1.0000            1.0000        98.62
-NNDescent-k:auto-nt:auto-dp0 (extract)                 1_168.66         3.00     1_171.67       0.9999          1.0000            1.0000        98.62
-NNDescent-k:auto-nt:auto-s:auto-dp0.25 (query)         1_358.60        47.58     1_406.18       0.9997          1.0000            1.0000       115.79
-NNDescent-k:auto-nt:auto-dp0.25 (self)                 1_358.60       446.29     1_804.89       1.0000          1.0000            1.0000       115.79
-NNDescent-k:auto-nt:auto-dp0.25 (extract)              1_358.60         3.47     1_362.07       0.9999          1.0000            1.0000       115.79
-NNDescent-k:auto-nt:auto-s:auto-dp0.5 (query)          1_354.65        47.33     1_401.98       0.9998          1.0000            1.0000       115.79
-NNDescent-k:auto-nt:auto-dp0.5 (self)                  1_354.65       449.06     1_803.72       1.0000          1.0000            1.0000       115.79
-NNDescent-k:auto-nt:auto-dp0.5 (extract)               1_354.65         2.86     1_357.52       0.9999          1.0000            1.0000       115.79
-NNDescent-k:auto-nt:auto-s:auto-dp1 (query)            1_318.85        48.05     1_366.90       0.9998          1.0000            1.0000       115.79
-NNDescent-k:auto-nt:auto-dp1 (self)                    1_318.85       447.56     1_766.41       1.0000          1.0000            1.0000       115.79
-NNDescent-k:auto-nt:auto-dp1 (extract)                 1_318.85         3.13     1_321.99       0.9999          1.0000            1.0000       115.79
+Exhaustive (query)                                        11.26       655.32       666.57       1.0000          1.0000            1.0000        18.31
+Exhaustive (self)                                         11.26     6_515.80     6_527.05       1.0000          1.0000            1.0000        18.31
+NNDescent-k:auto-nt4-e:auto-dp0 (query)                  834.50        27.95       862.45       0.9978          1.0006            1.0000        74.60
+NNDescent-k:auto-nt4-dp0 (self)                          834.50       197.27     1_031.77       1.0000          1.0000            1.0000        74.60
+NNDescent-k:auto-nt4-dp0 (extract)                       834.50         4.12       838.62       0.9999          1.0000            1.0000        74.60
+NNDescent-k:auto-nt8-e:auto-dp0 (query)                  741.66        26.00       767.66       0.9977          1.0006            1.0000        79.39
+NNDescent-k:auto-nt8-dp0 (self)                          741.66       185.71       927.38       1.0000          1.0000            1.0000        79.39
+NNDescent-k:auto-nt8-dp0 (extract)                       741.66         3.20       744.86       0.9999          1.0000            1.0000        79.39
+NNDescent-k:auto-nt:auto-e0.1-dp0 (query)                734.08        19.28       753.36       0.9958          1.0008            1.0000        98.58
+NNDescent-k:auto-nt:auto-e0.3-dp0 (query)                734.08        34.60       768.68       0.9986          1.0006            1.0000        98.58
+NNDescent-k:auto-nt:auto-e:auto-dp0 (query)              734.08        25.46       759.53       0.9978          1.0006            1.0000        98.58
+NNDescent-k:auto-nt:auto-dp0 (self)                      734.08       187.99       922.06       1.0000          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-dp0 (extract)                   734.08         3.09       737.17       1.0000          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-e:auto-dp0.25 (query)           855.94        27.49       883.43       0.9997          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-dp0.25 (self)                   855.94       200.31     1_056.25       1.0000          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-dp0.25 (extract)                855.94         3.19       859.12       1.0000          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-e:auto-dp0.5 (query)            840.82        27.42       868.23       0.9998          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-dp0.5 (self)                    840.82       201.38     1_042.20       1.0000          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-dp0.5 (extract)                 840.82         2.69       843.51       1.0000          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-e:auto-dp1 (query)              826.95        28.81       855.77       0.9998          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-dp1 (self)                      826.95       199.64     1_026.59       1.0000          1.0000            1.0000        98.58
+NNDescent-k:auto-nt:auto-dp1 (extract)                   826.95         2.94       829.89       1.0000          1.0000            1.0000        98.58
 -----------------------------------------------------------------------------------------------------------------------------------------------------

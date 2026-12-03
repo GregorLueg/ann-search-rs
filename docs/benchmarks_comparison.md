@@ -28,7 +28,10 @@ uv run bench.py summarise
 - **Matched builds:** HNSW at M = 16 and ef_construction = 200 (ann-search,
   hnswlib, faiss `IndexHNSWFlat`, usearch at `f32`); the same graph on uniform
   8-bit codes (ann-search `HnswSq8uIndex`, faiss `IndexHNSWSQ` with
-  `QT_8bit_uniform`), both building on the codes; Annoy at 50 trees (ann-search, annoy);
+  `QT_8bit_uniform`, glass HNSW at `R = 32`, `L = 200` with `SQ8U` and no
+  refine step), all building on the codes. glass has no macOS wheel, so it is
+  built from source (commit `d2296ec`) with `benchmarks/glass_macos.py` and runs its NEON
+  kernels, not the AVX-512 ones it is tuned for; Annoy at 50 trees (ann-search, annoy);
   NN-Descent graphs of degree 30 (ann-search, pynndescent); IVF at
   `nlist = sqrt(n)` (ann-search, faiss `IndexIVFFlat`), each with its own
   default training: 30 k-means iterations here, 10 in faiss, which is most of
@@ -102,6 +105,7 @@ uv run bench.py summarise
 | exhaustive | **ann_search** | 0.0 | 404 | 404 | 17,778 | 17,778 | 17,778 |
 | exhaustive | **ann_search_gpu** | 0.0 | 398 | 1,127 | 14,149 | 14,149 | 14,149 |
 | exhaustive | faiss | 0.0 | 359 | 359 | 13,222 | 13,222 | 13,222 |
+| hnsw | glass_sq8 | 3.0 | 246 | 246 | 519,625 | 338,003 | 130,751 |
 | hnsw | **ann_search_sq8** | 1.2 | 422 | 422 | 335,888 | 220,663 | 141,250 |
 | hnsw | faiss_sq8 | 3.2 | 233 | 233 | 191,526 | 127,965 | n/a |
 | hnsw | faiss | 3.7 | 368 | 368 | 118,094 | 77,908 | 49,324 |
@@ -113,7 +117,7 @@ uv run bench.py summarise
 | ivf | **ann_search** | 0.3 | 622 | 622 | 154,195 | 154,195 | 127,619 |
 | ivf | faiss | 0.5 | 438 | 438 | 37,239 | 19,271 | 19,271 |
 | nndescent | pynndescent | 1.5 | 830 | 830 | 168,565 | 114,978 | 94,472 |
-| nndescent | **ann_search** | 2.2 | 656 | 432 | 76,429 | 76,429 | 55,112 |
+| nndescent | **ann_search** | 1.9 | 853 | 440 | 102,685 | 102,685 | 63,484 |
 | pipnn | **ann_search_mlx** | 0.5 | 807 | 888 | 155,021 | 155,021 | 134,376 |
 | pipnn | **ann_search_gpu** | 0.5 | 1,144 | 1,694 | 134,222 | 134,222 | 125,992 |
 | pipnn | **ann_search** | 0.5 | 609 | 609 | 88,158 | 65,590 | 44,080 |
@@ -134,6 +138,7 @@ The ann-benchmarks convention.
 | exhaustive | **ann_search_gpu** | 0.0 | 398 | 1,128 | 14,477 | 14,477 | 14,477 |
 | exhaustive | faiss | 0.0 | 359 | 359 | 8,910 | 8,910 | 8,910 |
 | exhaustive | **ann_search** | 0.0 | 404 | 407 | 5,220 | 5,220 | 5,220 |
+| hnsw | glass_sq8 | 18.8 | 245 | 245 | 77,392 | 50,892 | 19,084 |
 | hnsw | **ann_search_sq8** | 9.6 | 419 | 419 | 41,669 | 30,160 | 22,135 |
 | hnsw | faiss | 16.6 | 367 | 367 | 26,963 | 17,699 | 10,843 |
 | hnsw | faiss_sq8 | 18.9 | 232 | 232 | 25,596 | 17,514 | n/a |
@@ -145,7 +150,7 @@ The ann-benchmarks convention.
 | ivf | **ann_search** | 0.4 | 598 | 598 | 37,203 | 37,203 | 32,019 |
 | ivf | faiss | 0.6 | 434 | 434 | 12,742 | 6,592 | 6,592 |
 | nndescent | pynndescent | 8.2 | 789 | 789 | 36,090 | 25,222 | 19,525 |
-| nndescent | **ann_search** | 12.0 | 854 | 447 | 14,567 | 14,567 | 10,424 |
+| nndescent | **ann_search** | 10.0 | 933 | 454 | 24,577 | 24,577 | 15,097 |
 | pipnn | **ann_search** | 2.3 | 578 | 578 | 21,046 | 14,950 | 10,048 |
 
 ### SIFT, 10 threads
@@ -162,6 +167,7 @@ The ann-benchmarks convention.
 | exhaustive | **ann_search_gpu** | 0.1 | 1,099 | 3,068 | 5,166 | 5,166 | 5,166 |
 | exhaustive | **ann_search** | 0.1 | 1,099 | 1,100 | 3,529 | 3,529 | 3,529 |
 | exhaustive | faiss | 0.0 | 977 | 977 | 1,002 | 1,002 | 1,002 |
+| hnsw | glass_sq8 | 17.6 | 962 | 962 | 270,868 | 81,362 | n/a |
 | hnsw | **ann_search_sq8** | 23.3 | 1,304 | 948 | 196,488 | 110,219 | n/a |
 | hnsw | faiss_sq8 | 40.6 | 783 | 784 | 108,867 | 58,949 | n/a |
 | hnsw | **ann_search** | 42.9 | 1,245 | 1,246 | 86,892 | 48,828 | 27,117 |
@@ -172,8 +178,8 @@ The ann-benchmarks convention.
 | ivf | **ann_search_gpu** | 0.9 | 4,427 | 3,919 | 130,164 | 66,845 | 31,447 |
 | ivf | **ann_search** | 0.7 | 1,163 | 1,164 | 76,921 | 59,605 | 41,358 |
 | ivf | faiss | 8.6 | 1,342 | 1,342 | 14,041 | 7,182 | 3,670 |
+| nndescent | **ann_search** | 19.6 | 3,521 | 2,745 | 195,265 | 135,983 | 42,484 |
 | nndescent | pynndescent | 14.1 | 2,711 | 2,711 | 179,836 | 125,581 | 56,661 |
-| nndescent | **ann_search** | 22.5 | 3,476 | 2,809 | 67,019 | 37,714 | 20,688 |
 | pipnn | **ann_search_mlx** | 4.7 | 2,284 | 2,527 | 311,395 | 199,532 | 104,031 |
 | pipnn | **ann_search_gpu** | 4.5 | 3,437 | 5,160 | 240,534 | 154,696 | 86,901 |
 | pipnn | **ann_search** | 4.7 | 2,031 | 2,031 | 87,204 | 50,684 | 28,709 |
@@ -193,6 +199,7 @@ The ann-benchmarks convention.
 | exhaustive | faiss | 0.1 | 1,364 | 1,364 | 3,888 | 3,888 | 3,888 |
 | exhaustive | **ann_search** | 0.1 | 1,021 | 1,021 | 2,990 | 2,990 | 2,990 |
 | hnsw | **ann_search_sq8** | 51.2 | 1,232 | 906 | 110,381 | 35,991 | 10,018 |
+| hnsw | glass_sq8 | 27.8 | 1,464 | 1,464 | 92,203 | 62,208 | 17,845 |
 | hnsw | **ann_search** | 73.1 | 1,195 | 1,196 | 71,277 | 39,701 | 12,561 |
 | hnsw | faiss | 66.0 | 1,573 | 1,573 | 64,921 | 20,851 | 5,276 |
 | hnsw | usearch | 149.8 | 1,243 | 1,243 | 28,398 | 9,254 | 2,650 |
@@ -203,7 +210,7 @@ The ann-benchmarks convention.
 | ivf | **ann_search** | 0.9 | 1,078 | 1,079 | 103,474 | 77,405 | 33,365 |
 | ivf | faiss | 6.3 | 1,705 | 1,705 | 29,724 | 15,467 | 4,066 |
 | nndescent | pynndescent | 24.8 | 3,490 | 3,490 | 111,076 | 73,508 | 32,470 |
-| nndescent | **ann_search** | 35.4 | 3,492 | 2,623 | 65,202 | 37,770 | 10,819 |
+| nndescent | **ann_search** | 32.2 | 3,648 | 3,036 | 96,550 | 49,052 | 21,070 |
 | pipnn | **ann_search_mlx** | 6.2 | 2,415 | 2,495 | 139,974 | 74,643 | n/a |
 | pipnn | **ann_search_gpu** | 5.8 | 3,852 | 4,768 | 129,857 | 71,601 | n/a |
 | pipnn | **ann_search** | 5.8 | 2,009 | 2,010 | 48,269 | 25,829 | 7,288 |
@@ -212,5 +219,5 @@ The ann-benchmarks convention.
 
 ### Runtime info
 
-*ann-search-rs 0.14.0 (commit py-v0.7.2-9-gd88a2a0), run on 2026-12-03 on Apple M1 Max. Runs span commits py-v0.7.2-10-g6c410b1, py-v0.7.2-9-gd88a2a0. Compared against annoy 1.17.3, faiss-cpu 1.16.0, hnswlib 0.8.0, pynndescent 0.8.0, usearch 2.26.6.*
+*ann-search-rs 0.14.0 (commit py-v0.7.2-9-gd88a2a0), run on 2026-12-03 on Apple M1 Max. Runs span commits py-v0.7.2-20-g14eab34, py-v0.7.2-9-gd88a2a0. Compared against annoy 1.17.3, faiss-cpu 1.16.0, hnswlib 0.8.0, pynndescent 0.8.0, usearch 2.26.6.*
 *All benchmarks were run on M1 Max MacBook Pro with 64 GB unified memory.*

@@ -72,7 +72,7 @@ recall target. `n/a` means no point on its sweep got there.
 | pipnn | **ann_search_gpu** | 8,471 | 12.1 | 12.2 | 13.2 |
 | pipnn | **ann_search** | 2,768 | 13.7 | 15.2 | 19.1 |
 | nndescent_graph | **ann_search** | 4,673 | 14.9 | 14.9 | 14.9 |
-| nndescent | **ann_search** | 8,938 | 22.5 | 22.5 | 22.5 |
+| nndescent | **ann_search** | 8,609 | 18.4 | 18.4 | 18.4 |
 | nndescent | pynndescent | 7,136 | 26.5 | 26.5 | 35.7 |
 | hnsw | **ann_search** | 1,875 | 39.8 | 44.6 | 70.7 |
 | ivf | faiss | 3,168 | 54.3 | 72.5 | 114.1 |
@@ -89,5 +89,5 @@ recall target. `n/a` means no point on its sweep got there.
 
 ### Runtime info
 
-*ann-search-rs 0.14.0 (commit py-v0.7.2-7-g53cf218-dirty), run on 2026-12-03 on Apple M1 Max. Compared against annoy 1.17.3, faiss-cpu 1.16.0, hnswlib 0.8.0, pynndescent 0.8.0, usearch 2.26.6.*
+*ann-search-rs 0.14.0 (commit py-v0.7.2-7-g53cf218-dirty), run on 2026-12-03 on Apple M1 Max. Runs span commits py-v0.7.2-20-g14eab34, py-v0.7.2-7-g53cf218-dirty. Compared against annoy 1.17.3, faiss-cpu 1.16.0, hnswlib 0.8.0, pynndescent 0.8.0, usearch 2.26.6.*
 *All benchmarks were run on M1 Max MacBook Pro with 64 GB unified memory.*
