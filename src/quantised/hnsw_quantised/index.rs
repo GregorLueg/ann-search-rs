@@ -88,7 +88,12 @@ where
     ///
     /// The built index
     pub fn from_codec(codec: C, params: &GraphBuildParams) -> Self {
-        let (graph, hierarchy) = Self::build_topology(&codec, params, |a, b| codec.score_sym(a, b));
+        let (graph, hierarchy) = build_hierarchical_graph_prefetch::<T, _, _>(
+            codec.n(),
+            params,
+            |a, b| codec.score_sym(a, b),
+            |id| codec.prefetch(id),
+        );
         Self::from_parts(codec, graph, hierarchy, params)
     }
 
