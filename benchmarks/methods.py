@@ -299,7 +299,14 @@ def pynndescent_nndescent(train: np.ndarray, threads: int, metric: str) -> Built
     """pynndescent at n_neighbors = 30. `prepare()` counts towards the build."""
     from pynndescent import NNDescent
 
-    index = NNDescent(train, metric=metric, n_neighbors=NND_K_GRAPH, n_jobs=threads)
+    # Batch queries are serial unless asked for, whatever `n_jobs` says.
+    index = NNDescent(
+        train,
+        metric=metric,
+        n_neighbors=NND_K_GRAPH,
+        n_jobs=threads,
+        parallel_batch_queries=threads > 1,
+    )
     index.prepare()
 
     @beartype
@@ -325,6 +332,7 @@ METHODS: dict[str, Callable[[np.ndarray, int, str], Built]] = {
         "HnswSq8uIndex", "ef_search", EF_GRID, m=HNSW_M, ef_construction=HNSW_EFC
     ),
     "ann_search:ivf": ann_search_builder("IvfIndex", "nprobe", NPROBE_GRID),
+    "ann_search:pipnn": ann_search_builder("PipnnIndex", "ef_search", EF_GRID),
     "ann_search:nndescent": ann_search_builder(
         "NNDescentIndex", "ef_search", NND_EF_GRID, n_neighbors=NND_K_GRAPH
     ),
@@ -336,10 +344,20 @@ METHODS: dict[str, Callable[[np.ndarray, int, str], Built]] = {
         lambda b: {"beam_width": b, "max_beam_iters": 3 * b},
         BEAM_GRID,
     ),
+    "ann_search_gpu:pipnn": ann_search_builder(
+        "PipnnGpuIndex",
+        lambda b: {"beam_width": b, "max_beam_iters": 3 * b},
+        BEAM_GRID,
+    ),
     "ann_search_mlx:exhaustive": ann_search_builder("ExhaustiveMlxIndex", None, [None]),
     "ann_search_mlx:ivf": ann_search_builder("IvfMlxIndex", "nprobe", NPROBE_GRID),
     "ann_search_mlx:cagra": ann_search_builder(
         "CagraMlxIndex",
+        lambda b: {"beam_width": b, "max_beam_iters": 3 * b},
+        BEAM_GRID,
+    ),
+    "ann_search_mlx:pipnn": ann_search_builder(
+        "PipnnMlxIndex",
         lambda b: {"beam_width": b, "max_beam_iters": 3 * b},
         BEAM_GRID,
     ),
