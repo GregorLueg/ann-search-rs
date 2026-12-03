@@ -23,7 +23,7 @@ pub use crate::utils::DimensionValidation;
 pub use crate::utils::FlattenData;
 
 #[cfg(feature = "binary")]
-pub use crate::binary::ivf_saq::SaqParams;
+pub use crate::binary::saq::SaqParams;
 #[cfg(feature = "binary")]
 pub use crate::binary::vec_store::{parse_store_encoding, StoreEncoding};
 #[cfg(feature = "gpu")]

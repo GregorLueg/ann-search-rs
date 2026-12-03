@@ -6,6 +6,7 @@ pub mod binariser;
 pub mod dist_binary;
 pub mod exhaustive_binary;
 pub mod exhaustive_rabitq;
+pub mod exhaustive_saq;
 pub mod exhaustive_tq;
 pub mod ivf_binary;
 pub mod ivf_rabitq;

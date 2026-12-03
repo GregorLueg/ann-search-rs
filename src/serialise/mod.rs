@@ -791,6 +791,7 @@ mod tests {
 
         use crate::binary::exhaustive_binary::*;
         use crate::binary::exhaustive_rabitq::*;
+        use crate::binary::exhaustive_saq::*;
         use crate::binary::exhaustive_tq::*;
         use crate::binary::ivf_binary::*;
         use crate::binary::ivf_rabitq::*;
@@ -933,6 +934,30 @@ mod tests {
             |m| build_qg_index(m, 32, 64, None, 1.2, 1.2, "euclidean", 1, Verbosity::Quiet)
                 .unwrap(),
             |i, q| unwrap_knn(query_qg_index(q, i, K, 64, true, Verbosity::Quiet))
+        );
+
+        round_trip!(
+            test_round_trip_exhaustive_saq,
+            ExhaustiveIndexSaq<f32>,
+            |m| build_exhaustive_index_saq(
+                m,
+                None,
+                "euclidean",
+                1,
+                false,
+                NO_PATH,
+                StoreEncoding::Full,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_exhaustive_index_saq(
+                q,
+                i,
+                K,
+                None,
+                true,
+                Verbosity::Quiet
+            ))
         );
 
         round_trip!(
@@ -1273,6 +1298,30 @@ mod tests {
                 K,
                 Some(NLIST),
                 true,
+                Some(RERANK_FACTOR),
+                true,
+                Verbosity::Quiet
+            ))
+        );
+
+        store_round_trip!(
+            test_store_round_trip_exhaustive_saq,
+            ExhaustiveIndexSaq<f32>,
+            |m, p| build_exhaustive_index_saq(
+                m,
+                None,
+                "euclidean",
+                1,
+                true,
+                Some(p),
+                StoreEncoding::Full,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_exhaustive_index_saq(
+                q,
+                i,
+                K,
                 Some(RERANK_FACTOR),
                 true,
                 Verbosity::Quiet
@@ -2101,8 +2150,8 @@ mod tests {
         #[cfg(feature = "binary")]
         {
             use crate::binary::{
-                exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_tq::*, ivf_binary::*,
-                ivf_rabitq::*, ivf_saq::*, ivf_tq::*, qg::*,
+                exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_saq::*, exhaustive_tq::*,
+                ivf_binary::*, ivf_rabitq::*, ivf_saq::*, ivf_tq::*, qg::*,
             };
 
             kinds.extend([
@@ -2112,13 +2161,17 @@ mod tests {
                 <ExhaustiveIndexRaBitQ<f32> as IndexIo>::KIND,
                 <IvfIndexRaBitQ<f32> as IndexIo>::KIND,
                 <IvfIndexSaq<f32> as IndexIo>::KIND,
+                <ExhaustiveIndexSaq<f32> as IndexIo>::KIND,
                 <TurboQuantExhaustive<f32> as IndexIo>::KIND,
                 <IvfTurboQuant<f32> as IndexIo>::KIND,
             ]);
         }
 
         #[cfg(all(feature = "binary", feature = "quantised"))]
-        kinds.push(<crate::binary::rabitq::codec::HnswRaBitQIndex<f32> as IndexIo>::KIND);
+        kinds.extend([
+            <crate::binary::rabitq::codec::HnswRaBitQIndex<f32> as IndexIo>::KIND,
+            <crate::binary::saq::codec::HnswSaqIndex<f32> as IndexIo>::KIND,
+        ]);
 
         let total = kinds.len();
         kinds.sort_unstable();

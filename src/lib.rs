@@ -85,10 +85,12 @@ use faer_traits::ComplexField;
 
 #[cfg(all(feature = "binary", feature = "quantised"))]
 use crate::binary::rabitq::codec::HnswRaBitQIndex;
+#[cfg(all(feature = "binary", feature = "quantised"))]
+use crate::binary::saq::codec::HnswSaqIndex;
 #[cfg(feature = "binary")]
 use crate::binary::{
-    exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_tq::*, ivf_binary::*, ivf_rabitq::*,
-    ivf_saq::*, ivf_tq::*, qg::*, rabitq::rotator::RotatorKind,
+    exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_saq::*, exhaustive_tq::*, ivf_binary::*,
+    ivf_rabitq::*, ivf_saq::*, ivf_tq::*, qg::*, rabitq::rotator::RotatorKind,
 };
 #[cfg(feature = "gpu")]
 use crate::gpu::{exhaustive_gpu::*, ivf_gpu::*, pipnn_gpu::PipnnIndexGpu};
@@ -5657,6 +5659,136 @@ where
     index.generate_knn(k, nprobe, rerank_factor, return_dist, verbosity)
 }
 
+////////////////////
+// Exhaustive SAQ //
+////////////////////
+
+#[cfg(feature = "binary")]
+/// Build an exhaustive SAQ index
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
+///   defaults.
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `seed` - Random seed
+/// * `save_store` - Whether to save a vector store for reranking
+/// * `save_path` - Path to save vector store files (required if save_store is
+///   true)
+/// * `store_encoding` - Precision the store keeps the rows at. Ignored
+///   without `save_store`.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The initialised `ExhaustiveIndexSaq`
+#[allow(clippy::too_many_arguments)]
+pub fn build_exhaustive_index_saq<T>(
+    mat: impl AnnMatrix<T>,
+    saq_params: Option<SaqParams>,
+    dist_metric: &str,
+    seed: usize,
+    save_store: bool,
+    save_path: Option<impl AsRef<Path>>,
+    store_encoding: StoreEncoding,
+    verbosity: Verbosity,
+) -> Result<ExhaustiveIndexSaq<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + Pod,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    let params = saq_params.unwrap_or_default();
+
+    if save_store {
+        let path = save_path.expect("save_path required when save_store is true");
+        ExhaustiveIndexSaq::build_with_vector_store(
+            mat,
+            metric,
+            params,
+            seed,
+            verbosity,
+            path,
+            store_encoding,
+        )
+    } else {
+        ExhaustiveIndexSaq::build(mat, metric, params, seed, verbosity)
+    }
+}
+
+#[cfg(feature = "binary")]
+/// Helper function to query a given exhaustive SAQ index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
+///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `index` - The exhaustive SAQ index
+/// * `k` - Number of neighbours to return
+/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
+///   distances (requires a vector store; 10 is a sensible start). `None`
+///   returns the SAQ estimates.
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_exhaustive_index_saq<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &ExhaustiveIndexSaq<T>,
+    k: usize,
+    rerank_factor: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + Pod,
+{
+    let (queries, _, dim) = query_mat.into_row_major();
+    index.query_batch(&queries, dim, k, rerank_factor, return_dist, verbosity)
+}
+
+#[cfg(feature = "binary")]
+/// Query an exhaustive SAQ index against itself
+///
+/// Generates a full kNN graph based on the internal data. Requires the vector
+/// store (use save_store=true when building).
+///
+/// ### Params
+///
+/// * `index` - Reference to built index
+/// * `k` - Number of neighbours
+/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
+///   distances, `None` returns the SAQ estimates
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_exhaustive_index_saq_self<T>(
+    index: &ExhaustiveIndexSaq<T>,
+    k: usize,
+    rerank_factor: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + Pod,
+{
+    index.generate_knn(k, rerank_factor, return_dist, verbosity)
+}
+
 ///////////////////////////
 // Exhaustive TurboQuant //
 ///////////////////////////
@@ -6274,6 +6406,136 @@ where
 /// A tuple of `(knn_indices, optional distances)`
 pub fn query_hnsw_rabitq_self<T>(
     index: &HnswRaBitQIndex<T>,
+    k: usize,
+    ef_search: usize,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    index.generate_knn(k, ef_search, return_dist, verbosity)
+}
+
+//////////////
+// HNSW-SAQ //
+//////////////
+
+#[cfg(all(feature = "binary", feature = "quantised"))]
+/// Build an HNSW index over SAQ codes
+///
+/// The graph is linked on exact distances and the float vectors are dropped
+/// afterwards, so the index is its codes plus its topology. Queries answer
+/// from the codes alone.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `m` - Base connectivity parameter. Layer 0 gets `2 * m` slots
+/// * `ef_construction` - Beam width during construction
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
+///   defaults. `var_bound_m` is unused here.
+/// * `seed` - Random seed for reproducibility
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The [`HnswSaqIndex`], or an error on an unsupported metric or invalid
+/// parameters.
+///
+/// ### Note
+///
+/// The float vectors are not retained. Returned distances are estimates from
+/// the codes.
+pub fn build_hnsw_saq_index<T>(
+    mat: impl AnnMatrix<T>,
+    m: usize,
+    ef_construction: usize,
+    dist_metric: &str,
+    saq_params: Option<SaqParams>,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<HnswSaqIndex<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+
+    HnswSaqIndex::build_saq(
+        mat,
+        m,
+        ef_construction,
+        metric,
+        saq_params.unwrap_or_default(),
+        seed,
+        verbosity,
+    )
+}
+
+#[cfg(all(feature = "binary", feature = "quantised"))]
+/// Helper function to query a given HNSW-SAQ index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
+///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `index` - Reference to the built HNSW-SAQ index
+/// * `k` - Number of neighbours to return
+/// * `ef_search` - Size of candidate list during search (higher = better
+///   recall, slower)
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_hnsw_saq_index<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &HnswSaqIndex<T>,
+    k: usize,
+    ef_search: usize,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let (queries, nq, dim) = query_mat.into_row_major();
+
+    query_parallel("HNSW-SAQ index", nq, return_dist, verbosity, |i| {
+        index.query(&queries[i * dim..(i + 1) * dim], k, ef_search)
+    })
+}
+
+#[cfg(all(feature = "binary", feature = "quantised"))]
+/// Helper function to self query the HNSW-SAQ index
+///
+/// Generates a full kNN graph based on the internal data. Stored vectors
+/// query through their own codes, so no re-encoding happens.
+///
+/// ### Params
+///
+/// * `index` - Reference to the built HNSW-SAQ index
+/// * `k` - Number of neighbours to return
+/// * `ef_search` - Size of candidate list during search
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_hnsw_saq_self<T>(
+    index: &HnswSaqIndex<T>,
     k: usize,
     ef_search: usize,
     return_dist: bool,

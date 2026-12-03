@@ -258,6 +258,10 @@ required-features = ["binary", "quantised"]
 name = "gridsearch_rabitq_graphs"
 required-features = ["binary", "quantised"]
 
+[[example]]
+name = "gridsearch_saq"
+required-features = ["binary", "quantised"]
+
 #######################
 # Bench and profiling #
 #######################

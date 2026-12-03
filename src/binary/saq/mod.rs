@@ -13,10 +13,15 @@
 //! Adjustment and Dimension Segmentation", SIGMOD 2026, arXiv:2509.12086.
 
 pub mod caq;
+#[cfg(feature = "quantised")]
+pub mod codec;
 pub mod plan;
+pub(crate) mod scan;
+pub mod space;
 
 pub use caq::*;
 pub use plan::*;
+pub use space::SaqParams;
 
 use crate::prelude::*;
 
@@ -49,7 +54,7 @@ pub fn long_code_bytes(dim: usize, width: usize) -> usize {
 /// ### Params
 ///
 /// * `levels` - One level per dimension, length a multiple of 8
-/// * `width` - Bits per level, `1..=12`
+/// * `width` - Bits per level, `1..=13`
 /// * `out` - Destination, [`long_code_bytes`] long
 pub fn pack_long_code(levels: &[u16], width: usize, out: &mut [u8]) {
     for (group, bytes) in levels
@@ -77,7 +82,7 @@ pub fn pack_long_code(levels: &[u16], width: usize, out: &mut [u8]) {
 /// * `query` - Rotated query segment, length a multiple of 8
 /// * `code` - Packed levels, see [`pack_long_code`], followed by at least
 ///   [`LONG_CODE_PAD`] readable bytes
-/// * `width` - Bits per level, `1..=12`
+/// * `width` - Bits per level, `1..=13`
 ///
 /// ### Returns
 ///
@@ -97,7 +102,8 @@ pub fn long_inner_product<T: AnnSearchFloat>(query: &[T], code: &[u8], width: us
         10 => long_ip::<T, 10>(query, code),
         11 => long_ip::<T, 11>(query, code),
         12 => long_ip::<T, 12>(query, code),
-        _ => panic!("long code width {width} outside 1..=12"),
+        13 => long_ip::<T, 13>(query, code),
+        _ => panic!("long code width {width} outside 1..=13"),
     }
 }
 
@@ -148,7 +154,7 @@ mod tests {
 
     #[test]
     fn test_long_code_round_trips_through_the_inner_product() {
-        for width in 1..=12 {
+        for width in 1..=13 {
             let dim = 64;
             let levels: Vec<u16> = (0..dim)
                 .map(|j| ((j * 7 + 3) % (1 << width)) as u16)
