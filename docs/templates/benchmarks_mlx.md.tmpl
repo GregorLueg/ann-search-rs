@@ -118,7 +118,9 @@ cargo run --example bench_mlx_nndescent --features gpu,mlx --release
 
 NN-Descent, the CAGRA pruning and the beam search all run as MLX Metal kernels.
 The parameters match [the wgpu CAGRA section](benchmarks_gpu.md#cagra-type-querying);
-`CagraMlxSearchParams` takes the same fields as `CagraGpuSearchParams`.
+`CagraMlxSearchParams` takes the same fields as `CagraGpuSearchParams`. The
+`PiPNN-*` rows build the PiPNN graph on the CPU (`build_pipnn_index_mlx`) and
+run the same MLX beam search over it.
 
 <details>
 <summary><b>MLX NNDescent with CAGRA style pruning - Euclidean (Gaussian)</b>:</summary>
