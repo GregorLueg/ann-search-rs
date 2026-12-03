@@ -3,6 +3,27 @@
 Changes to the `ann-search-rs` crate. The Python package `ann-search` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.14.0
+
+**Breaking**
+
+- `CagraGpuSearchParams::new()` and `CagraMlxSearchParams::new()` take a fifth
+  argument, `half_vectors`. `cagra_search_batch_gpu()` gains `vectors_half` and
+  `routed` arguments.
+
+**Features**
+
+- PiPNN on wgpu and MLX: `build_pipnn_index_gpu()` / `_mlx()`, with
+  `query_pipnn_index_gpu()` / `_mlx()` and the `_self` variants. CPU build,
+  CAGRA beam search on the device.
+- The CAGRA beam search (NN-Descent and PiPNN on wgpu and MLX) can walk an
+  fp16 copy of the vectors and rescore the best candidates in f32
+  (`half_vectors`). By default the copy is made while it fits in 80% of the
+  device memory budget. Returned distances stay exact; results can differ at
+  the same seed.
+- Faster CAGRA search on wgpu (plane-wide kernel, query routing on the device)
+  and on MLX at dimensions 68 to 256. Results can differ at the same seed.
+
 ## 0.13.2
 
 - New PiPNN graph index (`build_pipnn_index()`, `query_pipnn_index()`,
