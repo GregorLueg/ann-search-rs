@@ -60,7 +60,7 @@ const CELL_ROW_TILE: usize = 512;
 
 /// Per-thread scratch of the batched search: block queries, probe CSR,
 /// `(cell, query)` pairs, residual tile and norms, widened code tile and
-/// norms, GEMM output, and the per-query scan buffers.
+/// norms, GEMM output, and the per-query scan and probe buffers.
 struct BatchScratch<T> {
     q_block: Vec<T>,
     probe_off: Vec<usize>,
@@ -72,6 +72,7 @@ struct BatchScratch<T> {
     w_sq: Vec<T>,
     d_tile: Vec<T>,
     qr: Vec<T>,
+    cd: Vec<(T, usize)>,
 }
 
 impl<T> Default for BatchScratch<T> {
@@ -87,6 +88,7 @@ impl<T> Default for BatchScratch<T> {
             w_sq: Vec::new(),
             d_tile: Vec::new(),
             qr: Vec::new(),
+            cd: Vec::new(),
         }
     }
 }
@@ -452,18 +454,23 @@ where
             let cosine = self.metric == Dist::Cosine;
             let nprobe = self.resolve_nprobe(nprobe);
             let kk = k.min(self.n);
+            let c_sq = self.centroid_sq();
             let probes: Vec<Vec<usize>> = queries
-                .par_chunks_exact(dim)
-                .map_init(
-                    || vec![T::zero(); dim],
-                    |buf, q| {
-                        buf.copy_from_slice(q);
-                        if cosine {
-                            normalise_vector(buf);
-                        }
-                        self.probe(buf, nprobe, kk)
-                    },
-                )
+                .par_chunks(GEMM_QUERY_TILE * dim)
+                .flat_map_iter(|chunk| {
+                    let mut qs = chunk.to_vec();
+                    if cosine {
+                        qs.chunks_exact_mut(dim).for_each(normalise_vector);
+                    }
+                    let (mut d, mut cd, mut cells, mut off) =
+                        (Vec::new(), Vec::new(), Vec::new(), vec![0]);
+                    self.probe_many(
+                        &qs, nprobe, kk, &c_sq, &mut d, &mut cd, &mut cells, &mut off,
+                    );
+                    off.windows(2)
+                        .map(|w| cells[w[0]..w[1]].to_vec())
+                        .collect::<Vec<_>>()
+                })
                 .collect();
             let mut order: Vec<u32> = (0..nq as u32).collect();
             order.par_sort_by_key(|&i| probes[i as usize][0]);
@@ -504,6 +511,67 @@ where
     fn probe(&self, q: &[T], nprobe: usize, k: usize) -> Vec<usize> {
         let mut cluster_scores = self.get_centroids_prenorm(q, nprobe);
         select_probed_clusters(&mut cluster_scores, &self.offsets, nprobe, k)
+    }
+
+    /// `|c|^2` per centroid.
+    fn centroid_sq(&self) -> Vec<T> {
+        self.centroids
+            .chunks_exact(self.dim)
+            .map(|c| T::dot_simd(c, c))
+            .collect()
+    }
+
+    /// Probe a run of queries with GEMMs against the centroids, ranking the
+    /// cells by `|c|^2 - 2 q.c`, which orders them as `|q - c|^2` does.
+    ///
+    /// ### Params
+    ///
+    /// * `qs` - Row-major queries in the index's space
+    /// * `nprobe` - Number of cells to search, already resolved
+    /// * `k` - Number of neighbours the probes must be able to reach
+    /// * `c_sq` - `|c|^2` per centroid
+    /// * `d_tile` - Scratch for the GEMM output
+    /// * `cd` - Scratch for one query's cell scores
+    /// * `cells` - Receives the probed cells of each query, nearest first
+    /// * `off` - Receives the end of each query's run in `cells`
+    #[allow(clippy::too_many_arguments)]
+    fn probe_many(
+        &self,
+        qs: &[T],
+        nprobe: usize,
+        k: usize,
+        c_sq: &[T],
+        d_tile: &mut Vec<T>,
+        cd: &mut Vec<(T, usize)>,
+        cells: &mut Vec<usize>,
+        off: &mut Vec<usize>,
+    ) {
+        let (dim, nlist) = (self.dim, self.nlist);
+        let two = T::one() + T::one();
+        let c_mat = MatRef::from_row_major_slice(&self.centroids, nlist, dim);
+        for tile in qs.chunks(GEMM_QUERY_TILE * dim) {
+            let g = tile.len() / dim;
+            d_tile.resize(g * nlist, T::zero());
+            gemm(
+                MatMut::from_row_major_slice_mut(d_tile, g, nlist),
+                Accum::Replace,
+                MatRef::from_row_major_slice(tile, g, dim),
+                c_mat.transpose(),
+                T::one(),
+                Par::Seq,
+            );
+            for dots in d_tile.chunks_exact(nlist) {
+                cd.clear();
+                cd.extend(
+                    dots.iter()
+                        .zip(c_sq)
+                        .enumerate()
+                        .map(|(c, (&d, &cs))| (cs - two * d, c)),
+                );
+                cells.extend(select_probed_clusters(cd, &self.offsets, nprobe, k));
+                off.push(cells.len());
+            }
+        }
     }
 
     /// Move a query into cell `c`'s code units.
@@ -710,6 +778,11 @@ where
         let two = T::one() + T::one();
         let block_size =
             (nq / rayon::current_num_threads().max(1)).clamp(MIN_QUERY_BLOCK, MAX_QUERY_BLOCK);
+        let c_sq = if probes.is_none() {
+            self.centroid_sq()
+        } else {
+            Vec::new()
+        };
 
         let block_results: Vec<BlockResult<T>> = order
             .par_chunks(block_size)
@@ -724,22 +797,33 @@ where
                 s.probe_off.clear();
                 s.probe_cells.clear();
                 s.probe_off.push(0);
-                for (bi, &qi) in block.iter().enumerate() {
-                    match probes {
-                        Some(p) => s.probe_cells.extend_from_slice(&p[qi as usize]),
-                        None => s.probe_cells.extend(self.probe(
-                            &s.q_block[bi * dim..(bi + 1) * dim],
-                            nprobe,
-                            k,
-                        )),
+                match probes {
+                    Some(p) => {
+                        for &qi in block {
+                            s.probe_cells.extend_from_slice(&p[qi as usize]);
+                            s.probe_off.push(s.probe_cells.len());
+                        }
                     }
-                    s.probe_off.push(s.probe_cells.len());
+                    None => self.probe_many(
+                        &s.q_block,
+                        nprobe,
+                        k,
+                        &c_sq,
+                        &mut s.d_tile,
+                        &mut s.cd,
+                        &mut s.probe_cells,
+                        &mut s.probe_off,
+                    ),
                 }
 
+                // Each query's nearest cell sorts into a first pass, so its
+                // heap threshold is tight before the farther cells arrive.
                 s.pairs.clear();
                 for bi in 0..nb {
-                    for &c in &s.probe_cells[s.probe_off[bi]..s.probe_off[bi + 1]] {
-                        s.pairs.push(((c as u64) << 32) | bi as u64);
+                    let cells = &s.probe_cells[s.probe_off[bi]..s.probe_off[bi + 1]];
+                    for (rank, &c) in cells.iter().enumerate() {
+                        let pass = ((rank > 0) as u64) << 63;
+                        s.pairs.push(pass | ((c as u64) << 32) | bi as u64);
                     }
                 }
                 s.pairs.sort_unstable();
@@ -749,9 +833,10 @@ where
 
                 let mut g0 = 0;
                 while g0 < s.pairs.len() {
-                    let cell = (s.pairs[g0] >> 32) as usize;
+                    let key = s.pairs[g0] >> 32;
+                    let cell = (key & 0x7FFF_FFFF) as usize;
                     let mut g1 = g0 + 1;
-                    while g1 < s.pairs.len() && (s.pairs[g1] >> 32) as usize == cell {
+                    while g1 < s.pairs.len() && s.pairs[g1] >> 32 == key {
                         g1 += 1;
                     }
 
