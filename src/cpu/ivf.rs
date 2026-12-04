@@ -6,8 +6,8 @@ use rayon::prelude::*;
 use thousands::Separable;
 
 use crate::prelude::*;
-use crate::utils::dist::cosine_from_dot;
 use crate::utils::gemm::gemm;
+use crate::utils::heap_structs::{push_cosine_from_dots, push_l2_from_dots};
 use crate::utils::k_means_utils::*;
 use crate::utils::verbosity::{BuildLog, QueryProgress};
 use crate::utils::*;
@@ -552,7 +552,6 @@ where
             .min(self.nlist);
         let k = k.min(self.n);
         let cosine = matches!(self.metric, Dist::Cosine);
-        let two = T::one() + T::one();
         // Euclidean keeps a margin past `k` for the exact rerank, so expansion
         // error near the k-th distance cannot drop a true neighbour
         let k_heap = if cosine {
@@ -672,20 +671,22 @@ where
                                         let heap = &mut heaps[bi];
                                         let dots = &d_tile[gi * rows..(gi + 1) * rows];
                                         if cosine {
-                                            for (j, &d) in dots.iter().enumerate() {
-                                                let dist =
-                                                    cosine_from_dot(d, qn * self.norms[r0 + j]);
-                                                if dist < heap.threshold() {
-                                                    heap.push(dist, r0 + j);
-                                                }
-                                            }
+                                            push_cosine_from_dots(
+                                                dots,
+                                                &self.norms[r0..r1],
+                                                qn,
+                                                r0,
+                                                heap,
+                                            );
                                         } else {
-                                            for (j, &d) in dots.iter().enumerate() {
-                                                let dist = qn + x_sq[r0 + j] - two * d;
-                                                if dist < heap.threshold() {
-                                                    heap.push(dist, r0 + j);
-                                                }
-                                            }
+                                            push_l2_from_dots(
+                                                dots,
+                                                &x_sq[r0..r1],
+                                                qn,
+                                                T::one(),
+                                                r0,
+                                                heap,
+                                            );
                                         }
                                     }
                                 }
