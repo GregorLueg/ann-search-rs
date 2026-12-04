@@ -16,7 +16,7 @@ squared Euclidean and warn to a stdout you can't see, which is a much worse
 failure across FFI than a loud one. Nothing in this package sends the core a
 string it hasn't already validated.
 
-Twenty-two indices don't support Manhattan, the thirteen quantised ones included:
+Twenty-five indices don't support Manhattan, the fifteen quantised ones included:
 every codec there is built on inner products, which is what makes the integer
 arithmetic work. See the [table](choosing.md#the-table); asking for it raises
 rather than falling back.

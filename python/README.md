@@ -85,7 +85,7 @@ fall, so there's no reason to go higher.
 
 ## Quantised
 
-Thirteen more estimators over compressed vectors, for when memory is the binding
+Fifteen more estimators over compressed vectors, for when memory is the binding
 constraint. Distances from these are the codec's estimate rather than the
 distance (bar `QgIndex`), and none of them support Manhattan.
 
@@ -100,6 +100,8 @@ it is worst on cosine. See [Quantised](docs/quantised.md).
 | `ExhaustiveSq8Index` | Brute force on 8-bit codes. 3.5x smaller at 32D, 3.9x at 128D. Slower than the float scan at 32D. |
 | `IvfSq8Index` | `IvfIndex` on 8-bit codes. |
 | `HnswSq8uIndex` | HNSW built *and* searched on 8-bit codes. The usual starting point. Faster to build and query; costs 0.07 recall on Euclidean, 0.26+ on cosine. |
+| `IvfZoomSq8Index` | `IvfIndex` on 8-bit codes of the residual to each cell, one step size per cell. For low-dimensional embeddings: recall@15 0.977 against `IvfSq8Index`'s 0.904 on a 500k x 32 PCA embedding. Experimental. |
+| `HnswZoomSqIndex` | HNSW linked on exact distances, then searched on the same cell-residual codes. 0.97+ against `HnswSq8uIndex`'s 0.91 on the same data. Experimental. |
 | `ExhaustivePqIndex` | Product quantisation, `m` bytes per vector. |
 | `IvfPqIndex` | IVF plus PQ, codes learned on the cell residual. |
 | `ExhaustiveOpqIndex` | PQ with a learned rotation in front. |

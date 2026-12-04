@@ -24,12 +24,13 @@ Beyond that:
   dimensionality climbs: on the benchmark runs it queries 8.5x faster than
   brute force at 32 dimensions and 2.4x at 128.
 - **Memory is the binding constraint**: `HnswSq8uIndex`, which is the usual
-  first choice at a quarter of the vector memory. See
+  first choice at a quarter of the vector memory. On a low-dimensional
+  embedding (PCA, scVI, Harmony) try `IvfZoomSq8Index` first. See
   [Quantised](quantised.md). Staying uncompressed, `IvfIndex` is the smallest
   of the approximate indices and the two knobs (`nlist`, `nprobe`) are easy to
   reason about.
 - **You have a GPU and n is large**: `CagraGpuIndex`. See [GPU](gpu.md).
-- **You need Manhattan**: that rules out twenty-three of them. See the table.
+- **You need Manhattan**: that rules out twenty-five of them. See the table.
 
 ## The table
 
@@ -57,6 +58,8 @@ Beyond that:
 | `ExhaustiveSq8Index` | no | none, 8-bit codes | no | none |
 | `IvfSq8Index` | no | Voronoi cells, 8-bit codes | no | `nprobe` |
 | `HnswSq8uIndex` | no | layered graph over 8-bit codes | no | `ef_search` |
+| `IvfZoomSq8Index` | no | Voronoi cells, 8-bit cell-residual codes | no | `nprobe` |
+| `HnswZoomSqIndex` | no | layered graph over 8-bit cell-residual codes | no | `ef_search` |
 | `HnswRaBitQIndex` | no | layered graph over RaBitQ codes, no vectors | no | `ef_search`, `ex_bits` |
 | `QgIndex` | no | Vamana graph with RaBitQ neighbour blocks | no | `ef_search` |
 | `ExhaustivePqIndex` | no | none, product codes | no | none |
@@ -210,7 +213,7 @@ higher bar than beating brute force.
 
 ### Quantised
 
-Thirteen more estimators, covered on their own page: [Quantised](quantised.md).
+Fifteen more estimators, covered on their own page: [Quantised](quantised.md).
 The short version is that they store compressed vectors instead of floats, so
 they trade recall for memory, and that the distances they hand back are the
 codec's estimate rather than the distance.
@@ -219,7 +222,10 @@ Reach for one when memory is what's binding, and measure the recall before you
 commit. `HnswSq8uIndex` is the usual starting point, at a quarter of the
 *vector* memory with the same `ef_search` knob, but the codec is not cheap: on
 the benchmark runs it gives up 0.07 recall against plain HNSW on Euclidean and
-0.26 to 0.33 on cosine. `IvfSq8Index` if you were already on `IvfIndex`. The PQ
+0.26 to 0.33 on cosine. `IvfSq8Index` if you were already on `IvfIndex`.
+On a low-dimensional embedding (PCA, scVI, Harmony) the ZoomSQ8 pair loses far
+less: `IvfZoomSq8Index` and `HnswZoomSqIndex` keep a byte per dimension but put
+the grid at each cell's own scale. The PQ
 family or `HnswRaBitQIndex` when a quarter isn't enough of a saving, which in
 practice means a high-dimensional embedding space. `QgIndex` sits in the same
 module but is the opposite trade: bigger than the raw data, for query speed.

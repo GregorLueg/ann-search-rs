@@ -26,7 +26,7 @@ the [CHANGELOG](https://github.com/GregorLueg/ann-search-rs/blob/main/CHANGELOG.
 | Trees and hashing | Annoy, BallTree, Kd forest, LSH | default |
 | Graphs | HNSW, NN-Descent, Vamana, NSG, RNN-Descent, PiPNN | default |
 | Clustered | IVF, SOAR | default |
-| Quantised | BF16, SQ8 (exhaustive, IVF, HNSW), PQ, OPQ, SOAR-PQ, SOAR-OPQ | `quantised` |
+| Quantised | BF16, SQ8 (exhaustive, IVF, HNSW), ZoomSQ8 (IVF, HNSW), PQ, OPQ, SOAR-PQ, SOAR-OPQ | `quantised` |
 | Binary | Bitwise (SimHash, PCA hashing, sign), RaBitQ (exhaustive, IVF, HNSW), SAQ (exhaustive, IVF, HNSW), TurboQuant, Quantised Graph | `binary` |
 | GPU (wgpu) | Exhaustive, IVF, CAGRA-style, NN-Descent and clustered NN-Descent kNN graphs | `gpu` |
 | GPU (MLX) | Exhaustive, IVF, CAGRA-style, NN-Descent | `mlx`, experimental |
@@ -45,6 +45,12 @@ unevenly: the data are rotated into their principal components, and a
 dynamic programme gives the high-variance segments wider codes than the
 tail. Exhaustive and IVF SAQ re-rank from the same optional store; the HNSW
 variant needs `quantised` as well and answers from the codes alone.
+
+ZoomSQ8 is SQ8 for the low-dimensional embeddings single cell lives on (PCA,
+scVI, Harmony). Each vector is coded as its residual to a k-means cell
+centroid, with one step size per cell, so the grid follows the local density
+instead of spanning the whole dataset. Vectors that don't fit their cell's grid
+are kept exactly rather than clipped. IVF and HNSW variants, experimental.
 
 Every IVF-family index (CPU, wgpu, MLX) trains its cells with e-means by
 default (Bessa et al., 2026); `KMeansAlgorithm::Lloyd` in

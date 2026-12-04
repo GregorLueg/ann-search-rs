@@ -21,6 +21,11 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   (`build_exhaustive_index_saq()`, `build_ivf_index_saq()`,
   `build_hnsw_saq_index()`, the last also needs `quantised`) with
   `SaqParams`. Exhaustive and IVF can re-rank from the vector store.
+- ZoomSQ8 quantisation (`quantised`, experimental): IVF and HNSW indices on
+  8-bit codes of the residual to a k-means cell centroid, one step size per
+  cell, with vectors outside the grid stored exactly
+  (`build_ivf_zoom_sq8_index()`, `build_hnsw_zoom_sq_index()`, their query and
+  `_self` functions, and `IvfZoomSq8Index::query_batch()`).
 - PiPNN on wgpu and MLX: `build_pipnn_index_gpu()` / `_mlx()`, with
   `query_pipnn_index_gpu()` / `_mlx()` and the `_self` variants. CPU build,
   CAGRA beam search on the device.
