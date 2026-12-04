@@ -271,6 +271,15 @@ where
         }
     }
 
+    /// The rotation, row-major, for callers that rotate a batch with one GEMM.
+    ///
+    /// ### Returns
+    ///
+    /// `dim * dim` entries; `rotate_into` computes `R v`
+    pub(crate) fn matrix(&self) -> &[T] {
+        &self.rotation
+    }
+
     /// Rotate one vector into a caller-supplied buffer.
     ///
     /// ### Params

@@ -1,13 +1,13 @@
 # ann-search
 
 Approximate nearest-neighbour search built for single-cell and computational
-biology workloads. The [Rust crate](https://github.com/GregorLueg/ann-search-rs)
+biology workloads. The [Rust crate](https://github.com/bixverse/ann-search-rs)
 does the work. This is a thin scikit-learn shaped layer over it.
 
-Twenty-nine indices, all behind the same four-method surface: thirteen on the
-CPU, thirteen over quantised storage, three on the GPU. No CUDA runtime to
-install, since the GPU backend is wgpu, so it runs on Metal, Vulkan or DX12 and
-ships in the ordinary wheel.
+Thirty-seven indices, all behind the same four-method surface: fourteen on the
+CPU, fifteen over quantised storage, four on wgpu and four on MLX. No CUDA
+runtime to install, since the GPU backend is wgpu, so it runs on Metal, Vulkan
+or DX12 and ships in the ordinary wheel.
 
 ## Install
 
@@ -43,17 +43,18 @@ that.
 ## Where to go next
 
 - [Choosing an index](choosing.md) if you don't already know which one you
-  want. Twenty-seven is a lot of choice and most of them are wrong for your
+  want. Thirty-seven is a lot of choice and most of them are wrong for your
   problem.
 - [Quickstart](quickstart.md) for worked examples over the synthetic
   generators, including how to measure your own recall.
-- [Quantised](quantised.md) for the thirteen compressed indices, when memory is
+- [Quantised](quantised.md) for the fifteen compressed indices, when memory is
   what's binding.
-- [GPU](gpu.md) for the three device-resident indices and what they cost you.
+- [GPU](gpu.md) for the device-resident indices, wgpu and MLX, and what they
+  cost you.
 - [Guide](guide.md) for metrics, padding, threads, persistence and the sharp
   edges.
 - [API reference](api/indices.md) for every parameter of every index, with what
   each `None` default resolves to.
-- [Changelog](https://github.com/GregorLueg/ann-search-rs/blob/main/python/CHANGELOG.md)
+- [Changelog](https://github.com/bixverse/ann-search-rs/blob/main/python/CHANGELOG.md)
   for what changed in this package. It versions separately from the Rust crate,
   which keeps its own.

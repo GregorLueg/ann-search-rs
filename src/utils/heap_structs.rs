@@ -460,6 +460,143 @@ impl<T: Float> BoundedMaxHeap<T> {
 }
 
 /////////////////////
+// GEMM row scoring //
+/////////////////////
+
+/// Chunk width of the GEMM row scorers.
+const SCORE_CHUNK: usize = 8;
+
+/// Push one GEMM output row into a query's heap as squared Euclidean
+/// distances, `scale * (q_sq + x_sq - 2 dot)`.
+///
+/// A chunk of [`SCORE_CHUNK`] scores is tested against the heap threshold with
+/// a branch-free OR, so the common all-miss chunk vectorises; only a chunk
+/// with a hit is pushed element by element. The threshold is compared before
+/// scaling, divided by `scale` once per refresh.
+///
+/// ### Params
+///
+/// * `dots` - `q.x` for each row of the tile
+/// * `x_sq` - `|x|^2` for each row of the tile, at least `dots.len()` long
+/// * `q_sq` - `|q|^2`
+/// * `scale` - Multiplier from score units to distances, `1` for none
+/// * `r0` - Id of the tile's first row
+/// * `heap` - Receives `(distance, id)`
+// Kept out of line: inlined into a batched search's closure it compiled to a
+// slower loop.
+#[inline(never)]
+pub(crate) fn push_l2_from_dots<T: Float>(
+    dots: &[T],
+    x_sq: &[T],
+    q_sq: T,
+    scale: T,
+    r0: usize,
+    heap: &mut BoundedMaxHeap<T>,
+) {
+    const W: usize = SCORE_CHUNK;
+    let two = T::one() + T::one();
+    let inv = T::one() / scale;
+    let mut thr = heap.threshold() * inv;
+    let mut v = [T::zero(); W];
+    let x_sq = &x_sq[..dots.len()];
+    let full = dots.len() / W * W;
+    for (c, (d8, x8)) in dots
+        .as_chunks::<W>()
+        .0
+        .iter()
+        .zip(x_sq.as_chunks::<W>().0)
+        .enumerate()
+    {
+        let mut hit = false;
+        for o in 0..W {
+            v[o] = q_sq + x8[o] - two * d8[o];
+            hit |= v[o] < thr;
+        }
+        if hit {
+            for o in 0..W {
+                if v[o] < thr {
+                    heap.push(v[o] * scale, r0 + c * W + o);
+                    thr = heap.threshold() * inv;
+                }
+            }
+        }
+    }
+    for j in full..dots.len() {
+        let d = q_sq + x_sq[j] - two * dots[j];
+        if d < thr {
+            heap.push(d * scale, r0 + j);
+            thr = heap.threshold() * inv;
+        }
+    }
+}
+
+/// Push one GEMM output row into a query's heap as Cosine distances,
+/// `1 - dot / (|q| |x|)`, or `1` where the norm product is zero.
+///
+/// Same chunked threshold test as [`push_l2_from_dots`].
+///
+/// ### Params
+///
+/// * `dots` - `q.x` for each row of the tile
+/// * `norms` - `|x|` for each row of the tile, at least `dots.len()` long
+/// * `q_norm` - `|q|`
+/// * `r0` - Id of the tile's first row
+/// * `heap` - Receives `(distance, id)`
+#[inline(never)]
+pub(crate) fn push_cosine_from_dots<T: Float>(
+    dots: &[T],
+    norms: &[T],
+    q_norm: T,
+    r0: usize,
+    heap: &mut BoundedMaxHeap<T>,
+) {
+    const W: usize = SCORE_CHUNK;
+    // Divides unconditionally and selects after, so the chunk stays a select
+    // rather than a branch per lane.
+    let cos = |d: T, n: T| {
+        let np = q_norm * n;
+        let c = T::one() - d / np;
+        if np > T::zero() {
+            c
+        } else {
+            T::one()
+        }
+    };
+    let mut thr = heap.threshold();
+    let mut v = [T::zero(); W];
+    let norms = &norms[..dots.len()];
+    let full = dots.len() / W * W;
+    for (c, (d8, n8)) in dots
+        .as_chunks::<W>()
+        .0
+        .iter()
+        .zip(norms.as_chunks::<W>().0)
+        .enumerate()
+    {
+        let mut hit = false;
+        for o in 0..W {
+            v[o] = cos(d8[o], n8[o]);
+            hit |= v[o] < thr;
+        }
+        if hit {
+            for o in 0..W {
+                if v[o] < thr {
+                    heap.push(v[o], r0 + c * W + o);
+                    thr = heap.threshold();
+                }
+            }
+        }
+    }
+    for j in full..dots.len() {
+        let d = cos(dots[j], norms[j]);
+        if d < thr {
+            heap.push(d, r0 + j);
+            thr = heap.threshold();
+        }
+    }
+}
+
+/////////////////////
 // NeighbourQueue  //
 /////////////////////
 

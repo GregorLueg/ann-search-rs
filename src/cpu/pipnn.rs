@@ -1300,6 +1300,23 @@ where
         })
     }
 
+    /// Take the index apart for a device searcher.
+    ///
+    /// ### Returns
+    ///
+    /// `(vectors in stored order, flat n * r graph with u32::MAX padding, r,
+    /// entry, stored row to input row)`
+    #[cfg(any(feature = "gpu", mlx_available))]
+    pub(crate) fn into_parts(self) -> (Vec<T>, Vec<u32>, usize, u32, Vec<u32>) {
+        (
+            self.vectors_flat,
+            self.graph,
+            self.r,
+            self.entry,
+            self.original_ids,
+        )
+    }
+
     /// Size of the index in bytes.
     ///
     /// ### Returns

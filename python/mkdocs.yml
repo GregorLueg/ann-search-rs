@@ -1,8 +1,8 @@
 site_name: ann-search
 site_description: Vector search for single-cell and computational biology, in Rust.
-site_url: https://gregorlueg.github.io/ann-search-rs/
-repo_url: https://github.com/GregorLueg/ann-search-rs
-repo_name: GregorLueg/ann-search-rs
+site_url: https://bixverse.github.io/ann-search-rs/
+repo_url: https://github.com/bixverse/ann-search-rs
+repo_name: bixverse/ann-search-rs
 edit_uri: edit/main/python/docs/
 copyright: MIT licensed
 

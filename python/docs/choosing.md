@@ -1,6 +1,6 @@
 # Choosing an index
 
-Twenty-seven indices is a lot of choice, and for any given problem most of them
+Thirty-seven indices is a lot of choice, and for any given problem most of them
 are the wrong answer. This page is the short version.
 
 ## Start here
@@ -24,12 +24,13 @@ Beyond that:
   dimensionality climbs: on the benchmark runs it queries 8.5x faster than
   brute force at 32 dimensions and 2.4x at 128.
 - **Memory is the binding constraint**: `HnswSq8uIndex`, which is the usual
-  first choice at a quarter of the vector memory. See
+  first choice at a quarter of the vector memory. On a low-dimensional
+  embedding (PCA, scVI, Harmony) try `IvfZoomSq8Index` first. See
   [Quantised](quantised.md). Staying uncompressed, `IvfIndex` is the smallest
   of the approximate indices and the two knobs (`nlist`, `nprobe`) are easy to
   reason about.
 - **You have a GPU and n is large**: `CagraGpuIndex`. See [GPU](gpu.md).
-- **You need Manhattan**: that rules out twenty-three of them. See the table.
+- **You need Manhattan**: that rules out twenty-six of them. See the table.
 
 ## The table
 
@@ -42,7 +43,7 @@ Beyond that:
 | `NsgIndex` | no | pruned monotonic graph | yes | `ef_search` |
 | `PipnnIndex` | no | flat graph from leaf GEMMs, no beam searches | no | `ef_search` |
 | `RnnDescentIndex` | no | graph, pruned during descent | yes | `ef_search` |
-| `NNDescentIndex` | no | kNN graph | yes | `ef_search` |
+| `NNDescentIndex` | no | kNN graph | yes | `epsilon` |
 | `IvfIndex` | no | k-means Voronoi cells | no | `nprobe` |
 | `SoarIndex` | no | Voronoi cells with spilling | no | `nprobe` |
 | `AnnoyIndex` | no | random-projection forest | no | `search_budget` |
@@ -52,11 +53,14 @@ Beyond that:
 | `ExhaustiveGpuIndex` | yes | none, on device | no | none, recall is 1 |
 | `IvfGpuIndex` | no | Voronoi cells, on device | no | `nprobe` |
 | `CagraGpuIndex` | no | CAGRA graph, on device | no | `beam_width` |
+| `PipnnGpuIndex` | no | PiPNN graph, beam-searched on device | no | `beam_width` |
 | `ExhaustiveBf16Index` | no | none, `bf16` storage | no | none |
 | `IvfBf16Index` | no | Voronoi cells, `bf16` storage | no | `nprobe` |
 | `ExhaustiveSq8Index` | no | none, 8-bit codes | no | none |
 | `IvfSq8Index` | no | Voronoi cells, 8-bit codes | no | `nprobe` |
 | `HnswSq8uIndex` | no | layered graph over 8-bit codes | no | `ef_search` |
+| `IvfZoomSq8Index` | no | Voronoi cells, 8-bit cell-residual codes | no | `nprobe` |
+| `HnswZoomSqIndex` | no | layered graph over 8-bit cell-residual codes | no | `ef_search` |
 | `HnswRaBitQIndex` | no | layered graph over RaBitQ codes, no vectors | no | `ef_search`, `ex_bits` |
 | `QgIndex` | no | Vamana graph with RaBitQ neighbour blocks | no | `ef_search` |
 | `ExhaustivePqIndex` | no | none, product codes | no | none |
@@ -210,7 +214,7 @@ higher bar than beating brute force.
 
 ### Quantised
 
-Thirteen more estimators, covered on their own page: [Quantised](quantised.md).
+Fifteen more estimators, covered on their own page: [Quantised](quantised.md).
 The short version is that they store compressed vectors instead of floats, so
 they trade recall for memory, and that the distances they hand back are the
 codec's estimate rather than the distance.
@@ -219,7 +223,10 @@ Reach for one when memory is what's binding, and measure the recall before you
 commit. `HnswSq8uIndex` is the usual starting point, at a quarter of the
 *vector* memory with the same `ef_search` knob, but the codec is not cheap: on
 the benchmark runs it gives up 0.07 recall against plain HNSW on Euclidean and
-0.26 to 0.33 on cosine. `IvfSq8Index` if you were already on `IvfIndex`. The PQ
+0.26 to 0.33 on cosine. `IvfSq8Index` if you were already on `IvfIndex`.
+On a low-dimensional embedding (PCA, scVI, Harmony) the ZoomSQ8 pair loses far
+less: `IvfZoomSq8Index` and `HnswZoomSqIndex` keep a byte per dimension but put
+the grid at each cell's own scale. The PQ
 family or `HnswRaBitQIndex` when a quarter isn't enough of a saving, which in
 practice means a high-dimensional embedding space. `QgIndex` sits in the same
 module but is the opposite trade: bigger than the raw data, for query speed.
@@ -230,11 +237,11 @@ None of the above tells you what recall you'll get on your data. The crate's
 benchmark tables sweep every index over four synthetic distributions with hard
 numbers for build time, query time, recall and index size:
 
-- [Standard indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_standard.md)
-- [kNN graph construction](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_knn_graph.md)
-- [GPU indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_gpu.md)
-- [Quantised indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_quantised.md)
-- [Binary and RaBitQ indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_binary.md)
+- [Standard indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_standard.md)
+- [kNN graph construction](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_knn_graph.md)
+- [GPU indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_gpu.md)
+- [Quantised indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_quantised.md)
+- [Binary and RaBitQ indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_binary.md)
 
 Those runs use the same generators and seeds as
 [`ann_search.datasets`](api/datasets.md), so a Python measurement and a

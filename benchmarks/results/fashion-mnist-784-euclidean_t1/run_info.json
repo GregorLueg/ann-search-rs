@@ -1,6 +1,13 @@
 {
-  "version": "0.12.2",
-  "commit": "v0.12.2-22-g50a9abd-dirty",
-  "date": "2026-11-13",
-  "cpu": "Apple M1 Max"
+  "version": "0.14.0",
+  "commit": "py-v0.7.2-9-gd88a2a0",
+  "date": "2026-12-03",
+  "cpu": "Apple M1 Max",
+  "libraries": {
+    "annoy": "1.17.3",
+    "faiss-cpu": "1.16.0",
+    "hnswlib": "0.8.0",
+    "pynndescent": "0.8.0",
+    "usearch": "2.26.6"
+  }
 }

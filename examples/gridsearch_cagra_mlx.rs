@@ -240,7 +240,7 @@ fn main() {
 
     for &bw in &beam_widths {
         let max_iters = bw * 3;
-        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None);
+        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None, None);
 
         // External query
         println!(
@@ -283,7 +283,7 @@ fn main() {
         });
 
         // Self query
-        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None);
+        let params = CagraMlxSearchParams::new(Some(bw), Some(max_iters), None, None, None);
 
         println!("Self-querying CAGRA (beam_width={})...", bw);
         let start = Instant::now();
@@ -323,12 +323,99 @@ fn main() {
 
     println!("-----------------------------");
 
+    // PiPNN graph (built on the CPU), same beam search on the device
+    println!("Building MLX PiPNN index...");
+    let start = Instant::now();
+    let pipnn_idx = build_pipnn_index_mlx(
+        data.as_ref(),
+        None,
+        &cli.distance,
+        cli.seed as usize,
+        Verbosity::Quiet,
+    )
+    .unwrap();
+    let pipnn_build = start.elapsed().as_secs_f64() * 1000.0;
+    let pipnn_size = pipnn_idx.memory_usage_bytes() as f64 / (1024.0 * 1024.0);
+
+    for bw in [None, Some(16), Some(30), Some(48), Some(64)] {
+        let label = bw.map_or("auto".to_string(), |b| format!("bw{}", b));
+        let params =
+            || bw.map(|b| CagraMlxSearchParams::new(Some(b), Some(b * 3), None, None, None));
+
+        println!("Querying PiPNN ({})...", label);
+        let start = Instant::now();
+        let (nb, dist) = query_pipnn_index_mlx(
+            query_data.as_ref(),
+            &pipnn_idx,
+            cli.k,
+            params(),
+            true,
+            Verbosity::Quiet,
+        )
+        .unwrap();
+        results.push(scored_row(
+            format!("PiPNN-{} (query)", label),
+            pipnn_build,
+            start.elapsed().as_secs_f64() * 1000.0,
+            pipnn_size,
+            &true_neighbors,
+            true_distances.as_ref().unwrap(),
+            &nb,
+            dist.as_ref().unwrap(),
+            cli.k,
+        ));
+
+        println!("Self-querying PiPNN ({})...", label);
+        let start = Instant::now();
+        let (nb, dist) =
+            query_pipnn_index_mlx_self(&pipnn_idx, cli.k, params(), true, Verbosity::Quiet)
+                .unwrap();
+        results.push(scored_row(
+            format!("PiPNN-{} (self)", label),
+            pipnn_build,
+            start.elapsed().as_secs_f64() * 1000.0,
+            pipnn_size,
+            &true_neighbors_self,
+            true_distances_self.as_ref().unwrap(),
+            &nb,
+            dist.as_ref().unwrap(),
+            cli.k,
+        ));
+    }
+
+    println!("-----------------------------");
+
     print_results_size(
         &format!(
-            "{}k samples, {}D (Exhaustive vs CAGRA beam search)",
+            "{}k samples, {}D (Exhaustive vs CAGRA and PiPNN beam search)",
             cli.n_samples / 1000,
             cli.dim
         ),
         &results,
     );
+}
+
+/// Score one result set against the exhaustive ground truth.
+#[allow(clippy::too_many_arguments)]
+fn scored_row(
+    method: String,
+    build_ms: f64,
+    query_ms: f64,
+    size_mb: f64,
+    truth: &[Vec<usize>],
+    truth_dist: &[Vec<f32>],
+    got: &[Vec<usize>],
+    got_dist: &[Vec<f32>],
+    k: usize,
+) -> BenchmarkResultSize {
+    BenchmarkResultSize {
+        method,
+        build_time_ms: build_ms,
+        query_time_ms: query_ms,
+        total_time_ms: build_ms + query_ms,
+        recall_at_k: calculate_recall(truth, got, k),
+        mean_dist_rat: calculate_mean_distance_ratio(truth_dist, got_dist, k),
+        median_dist_rat: calculate_median_distance_ratio(truth_dist, got_dist, k),
+        index_size_mb: size_mb,
+    }
 }

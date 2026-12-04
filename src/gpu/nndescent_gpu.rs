@@ -40,6 +40,7 @@ use cubecl::Device;
 use cubecl_utils_rs::prelude::*;
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::sync::Mutex;
 use std::time::Instant;
 use thousands::*;
 
@@ -49,10 +50,9 @@ use crate::gpu::cagra_gpu_search::*;
 use crate::gpu::forest_gpu::*;
 use crate::gpu::*;
 use crate::prelude::*;
-use crate::utils::dist::cosine_from_dot;
 use crate::utils::nndescent_utils::{unpack_knn_graph, SENTINEL_PID};
 use crate::utils::permute_rows_in_place;
-use crate::utils::rp_forest::unpermute_knn_rows;
+use crate::utils::rp_forest::{router_entry_points, unpermute_knn_rows};
 pub use crate::utils::rp_forest::{compact_knn_rows, default_forest_trees};
 use crate::utils::verbosity::BuildLog;
 use crate::utils::SEED_MIX_32;
@@ -1852,6 +1852,10 @@ pub struct NNDescentGpu<T: AnnSearchFloat + CubeclFloat> {
     nav_graph_gpu: Option<GpuTensor<u32>>,
     /// GPU-resident vectors [n, dim_padded], unit-normalised under cosine
     vectors_gpu: Option<GpuTensor<T>>,
+    /// fp16 copy of the vectors for the walk, made on first use
+    half_rows: Mutex<HalfRows>,
+    /// GPU-resident forest router, for routing queries on the device
+    router_gpu: Option<RouterGpu<T>>,
 }
 
 ////////////////////
@@ -2136,6 +2140,8 @@ where
             converged,
             nav_graph_gpu,
             vectors_gpu,
+            half_rows: Mutex::new(HalfRows::Untried),
+            router_gpu: None,
             _device: device,
         })
     }
@@ -2183,13 +2189,26 @@ where
         let client = self._device.client();
         let use_cosine = self.metric == Dist::Cosine;
 
-        let entry_flat = self.query_entry_points(queries_flat, n_queries, n_entry);
+        // The plane kernel routes on the device; the host walk is the
+        // fallback for the serial kernel.
+        let routed = self
+            .router_gpu
+            .as_ref()
+            .filter(|_| plane_search_available(&GpuLimits::from_client(&client)))
+            .map(|r| (r, self.medoid));
+        let entry_flat = if routed.is_some() {
+            Vec::new()
+        } else {
+            self.query_entry_points(queries_flat, n_queries, n_entry)
+        };
 
+        let half = self.half_rows(query_params.half_vectors, &client)?;
         let result = cagra_search_batch_gpu(
             queries_flat,
             n_queries,
             self.dim,
             self.vectors_gpu.as_ref().unwrap(),
+            half.as_ref(),
             self.nav_graph_gpu.as_ref().unwrap(),
             self.n,
             self.k,
@@ -2198,6 +2217,7 @@ where
             seed,
             &query_params,
             Some(&entry_flat),
+            routed,
             &client,
         )?;
 
@@ -2222,65 +2242,17 @@ where
         n_queries: usize,
         n_entry: usize,
     ) -> Vec<u32> {
-        let use_cosine = self.metric == Dist::Cosine;
-        let medoid = self.medoid;
-        (0..n_queries)
-            .into_par_iter()
-            .flat_map_iter(|i| {
-                let query = &queries_flat[i * self.dim..(i + 1) * self.dim];
-                let q_norm = if use_cosine {
-                    T::calculate_l2_norm(query)
-                } else {
-                    T::one()
-                };
-                // The forest was built on the unit-normalised rows, so a cosine
-                // query is routed on the sphere too.
-                let routed = if use_cosine {
-                    let mut unit = query.to_vec();
-                    normalise_vector(&mut unit);
-                    std::borrow::Cow::Owned(unit)
-                } else {
-                    std::borrow::Cow::Borrowed(query)
-                };
-
-                // Score each candidate once, then select. The router returns
-                // whole leaves, hundreds of rows, and a sort comparator that
-                // recomputes both distances pays ~2 log n full-length distances
-                // per candidate, which dominates the query at high dim.
-                let mut scored: Vec<(T, usize)> = self
-                    .router
-                    .find_entry_points(&routed, n_entry * 4)
-                    .into_iter()
-                    .filter(|&c| c != medoid as usize)
-                    .map(|c| {
-                        let row = &self.vectors_flat[c * self.dim..(c + 1) * self.dim];
-                        let d = match self.metric {
-                            Dist::SquaredEuclidean => T::euclidean_simd(query, row),
-                            Dist::Cosine => {
-                                cosine_from_dot(T::dot_simd(query, row), q_norm * self.norms[c])
-                            }
-                            Dist::Manhattan => unreachable!(),
-                        };
-                        (d, c)
-                    })
-                    .collect();
-                let by_dist = |a: &(T, usize), b: &(T, usize)| {
-                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                };
-                let take = (n_entry - 1).min(scored.len());
-                if take < scored.len() {
-                    scored.select_nth_unstable_by(take, by_dist);
-                    scored.truncate(take);
-                }
-                scored.sort_unstable_by(by_dist);
-
-                let mut final_entries = Vec::with_capacity(n_entry);
-                final_entries.push(medoid);
-                final_entries.extend(scored.into_iter().map(|(_, idx)| idx as u32));
-                final_entries.resize(n_entry, 0);
-                final_entries.into_iter()
-            })
-            .collect()
+        router_entry_points(
+            &self.router,
+            &self.vectors_flat,
+            (!self.norms.is_empty()).then_some(self.norms.as_slice()),
+            self.dim,
+            self.metric,
+            self.medoid,
+            queries_flat,
+            n_queries,
+            n_entry,
+        )
     }
 
     /// CAGRA navigational graph, `n * k` node ids with `0x7FFFFFFF` in unfilled
@@ -2411,11 +2383,13 @@ where
             })
             .collect();
 
+        let half = self.half_rows(query_params.half_vectors, &client)?;
         cagra_search_batch_gpu(
             &self.vectors_flat,
             self.n,
             self.dim,
             self.vectors_gpu.as_ref().unwrap(),
+            half.as_ref(),
             self.nav_graph_gpu.as_ref().unwrap(),
             self.n,
             self.k,
@@ -2424,7 +2398,33 @@ where
             seed,
             &query_params,
             Some(&entry_flat),
+            None,
             &client,
+        )
+    }
+
+    /// The fp16 copy this search walks on, made on first use.
+    ///
+    /// ### Params
+    ///
+    /// * `choice` - `half_vectors` from the search parameters
+    /// * `client` - GPU compute client
+    ///
+    /// ### Returns
+    ///
+    /// The fp16 tensor, or `None` to walk on f32
+    fn half_rows(
+        &self,
+        choice: Option<bool>,
+        client: &Client,
+    ) -> Result<Option<GpuTensor<half::f16>>, AnnSearchErrors> {
+        resolve_half_rows(
+            &self.half_rows,
+            choice,
+            || device_rows(&self.vectors_flat, self.n, self.dim, self.dim_padded, self.metric).into_owned(),
+            self.n,
+            self.dim_padded,
+            client,
         )
     }
 
@@ -2445,24 +2445,27 @@ where
     /// `Ok(())`, or `BindingTooLarge` when the re-upload does not fit one
     /// binding on this device.
     fn ensure_gpu_tensors(&mut self) -> Result<(), AnnSearchErrors> {
+        let client = self._device.client();
+        if self.router_gpu.is_none() {
+            self.router_gpu = RouterGpu::new(&self.router, self.dim, &client)?;
+        }
         if self.nav_graph_gpu.is_some() {
             return Ok(());
         }
 
-        let client = self._device.client();
         let dim_padded = self.dim_padded;
-
-        let vectors_gpu = {
-            let rows = device_rows(
-                &self.vectors_flat,
-                self.n,
-                self.dim,
-                dim_padded,
-                self.metric,
-            );
-            GpuTensor::<T>::from_slice(&rows, vec![self.n, dim_padded], &client)?
-        };
-        self.vectors_gpu = Some(vectors_gpu);
+        let rows = device_rows(
+            &self.vectors_flat,
+            self.n,
+            self.dim,
+            dim_padded,
+            self.metric,
+        );
+        self.vectors_gpu = Some(GpuTensor::<T>::from_slice(
+            &rows,
+            vec![self.n, dim_padded],
+            &client,
+        )?);
 
         self.nav_graph_gpu = Some(GpuTensor::<u32>::from_slice(
             &self.nav_graph,
@@ -2832,7 +2835,7 @@ where
 /// ### Returns
 ///
 /// The rows, borrowed when `dim == dim_padded` and the metric is not cosine
-fn device_rows<'a, T: AnnSearchFloat>(
+pub(crate) fn device_rows<'a, T: AnnSearchFloat>(
     vectors_flat: &'a [T],
     n: usize,
     dim: usize,

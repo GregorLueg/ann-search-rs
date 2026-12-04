@@ -349,6 +349,18 @@ case "$KIND" in
             "turboquant:euclidean:correlated:768:50000|cargo run --example gridsearch_tq --release --features binary -- --data correlated --n-samples 50000 --dim 768"
             "turboquant:euclidean:lowrank:768:50000|cargo run --example gridsearch_tq --release --features binary -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 128"
             "turboquant:euclidean:embedding:768:50000|cargo run --example gridsearch_tq --release --features binary -- --data embedding --n-samples 50000 --dim 768"
+
+            "saq:euclidean:correlated:256:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 256"
+            "saq:euclidean:lowrank:256:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
+            "saq:euclidean:embedding:256:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 256"
+
+            "saq:euclidean:correlated:512:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 512"
+            "saq:euclidean:lowrank:512:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 512 --intrinsic-dim 64"
+            "saq:euclidean:embedding:512:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 512"
+
+            "saq:euclidean:correlated:768:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data correlated --n-samples 50000 --dim 768"
+            "saq:euclidean:lowrank:768:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data lowrank --n-samples 50000 --dim 768 --intrinsic-dim 128"
+            "saq:euclidean:embedding:768:50000|cargo run --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 768"
         )
         ;;
     quantised)
@@ -371,6 +383,14 @@ case "$KIND" in
             "hnsw_sq8u:euclidean:lowrank:32|cargo run --example gridsearch_hnsw_quantised --release --features quantised -- --distance euclidean --data lowrank"
             "hnsw_sq8u:euclidean:cell:128|cargo run --example gridsearch_hnsw_quantised --release --features quantised -- --distance euclidean --data cell --dim 128"
             "hnsw_sq8u:cosine:cell:128|cargo run --example gridsearch_hnsw_quantised --release --features quantised -- --distance cosine --data cell --dim 128"
+
+            "zoom_sq:euclidean:gaussian:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean"
+            "zoom_sq:cosine:gaussian:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance cosine"
+            "zoom_sq:euclidean:correlated:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data correlated"
+            "zoom_sq:euclidean:lowrank:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data lowrank"
+            "zoom_sq:euclidean:cell:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data cell"
+            "zoom_sq:euclidean:correlated:64|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data correlated --dim 64"
+            "zoom_sq:euclidean:cell:64|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data cell --dim 64"
 
             "pq:euclidean:correlated:256:50000|cargo run --example gridsearch_pq --release --features quantised -- --data correlated --n-samples 50000 --dim 256"
             "pq:euclidean:lowrank:256:50000|cargo run --example gridsearch_pq --release --features quantised -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"

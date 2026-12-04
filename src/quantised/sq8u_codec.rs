@@ -11,7 +11,7 @@ use crate::prelude::*;
 use crate::quantised::hnsw_quantised::codec::GraphCodec;
 use crate::quantised::int_kernels::*;
 use crate::quantised::uniform_quant::*;
-use crate::utils::validate_dim;
+use crate::utils::{prefetch_read, validate_dim};
 
 ///////////////
 // Sq8uQuery //
@@ -324,6 +324,26 @@ where
                     sq_dist_from_dot(&query.code, self.code(id), query.norm, self.code_norms[id]);
                 T::from_i64(d).unwrap()
             }
+        }
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, id: usize) {
+        // Same cap as the NN-Descent walk: whole row up to 16 lines, else the
+        // first 8 and the hardware prefetcher streams the rest.
+        // Counted from the line the row starts in: rows are packed at `dim`
+        // bytes, so most straddle one more line than `dim / 64`.
+        let row = self.code(id);
+        let start = row.as_ptr() as usize & !63;
+        let lines = (row.as_ptr() as usize + row.len() - 1 - start) / 64 + 1;
+        let take = if lines <= 16 { lines } else { 8 };
+        for l in 0..take {
+            prefetch_read((start + l * 64) as *const u8);
+        }
+        // The per-vector term lives in its own array: a second miss otherwise.
+        match self.metric {
+            Dist::Cosine => prefetch_read(unsafe { self.offset_dots.as_ptr().add(id) }),
+            _ => prefetch_read(unsafe { self.code_norms.as_ptr().add(id) }),
         }
     }
 

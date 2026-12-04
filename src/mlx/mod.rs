@@ -15,3 +15,4 @@ pub mod ivf_mlx;
 pub mod k_means_mlx;
 pub mod nndescent_index_mlx;
 pub mod nndescent_mlx;
+pub mod pipnn_mlx;

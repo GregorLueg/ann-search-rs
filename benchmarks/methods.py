@@ -27,8 +27,6 @@ SEARCH_K_GRID: list[int] = [
 NPROBE_GRID: list[int] = [2, 4, 8, 16, 32, 64, 128]
 NND_K_GRAPH: int = 30
 EPSILON_GRID: list[float] = [0.0, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5]
-# GloVe recall was still climbing at ef 640 for NN-Descent.
-NND_EF_GRID: list[int] = [*EF_GRID, 1280, 2560]
 BEAM_GRID: list[int] = [16, 32, 64, 128, 256]
 
 QueryFn = Callable[[np.ndarray, int | float | None], np.ndarray]
@@ -299,7 +297,14 @@ def pynndescent_nndescent(train: np.ndarray, threads: int, metric: str) -> Built
     """pynndescent at n_neighbors = 30. `prepare()` counts towards the build."""
     from pynndescent import NNDescent
 
-    index = NNDescent(train, metric=metric, n_neighbors=NND_K_GRAPH, n_jobs=threads)
+    # Batch queries are serial unless asked for, whatever `n_jobs` says.
+    index = NNDescent(
+        train,
+        metric=metric,
+        n_neighbors=NND_K_GRAPH,
+        n_jobs=threads,
+        parallel_batch_queries=threads > 1,
+    )
     index.prepare()
 
     @beartype
@@ -307,6 +312,44 @@ def pynndescent_nndescent(train: np.ndarray, threads: int, metric: str) -> Built
         return index.query(x, k=K, epsilon=float(eps))[0]
 
     return query, EPSILON_GRID
+
+
+#########
+# glass #
+#########
+
+
+@beartype
+def glass_hnsw_sq8(train: np.ndarray, threads: int, metric: str) -> Built:
+    """zilliztech glass HNSW on uniform 8-bit codes, built and searched as SQ8U.
+
+    SQ8U (one range for every dimension) matches faiss's `QT_8bit_uniform` and
+    the crate's `HnswSq8uIndex`; no refine step. `optimize()` tunes glass's
+    prefetch depth on sampled base points and counts towards the build.
+
+    Not on PyPI for macOS: build it with `glass_macos.py`. On ARM it runs its
+    NEON kernels, not the AVX-512 ones it is tuned for.
+    """
+    import glass
+
+    glass.set_num_threads(threads)
+    data = faiss_prep(train, metric)
+    glass_metric = "L2" if metric == "euclidean" else "IP"
+    index = glass.Index(
+        index_type="HNSW", metric=glass_metric, quant="SQ8U", R=2 * HNSW_M, L=HNSW_EFC
+    )
+    graph = index.build(data)
+    searcher = glass.Searcher(
+        graph=graph, data=data, metric=glass_metric, quantizer="SQ8U"
+    )
+    searcher.optimize()
+
+    @beartype
+    def query(x: np.ndarray, ef: int | float | None) -> np.ndarray:
+        searcher.set_ef(max(int(ef), K))
+        return searcher.batch_search(faiss_prep(x, metric), K, num_threads=threads)[0]
+
+    return query, EF_GRID
 
 
 ############
@@ -325,14 +368,20 @@ METHODS: dict[str, Callable[[np.ndarray, int, str], Built]] = {
         "HnswSq8uIndex", "ef_search", EF_GRID, m=HNSW_M, ef_construction=HNSW_EFC
     ),
     "ann_search:ivf": ann_search_builder("IvfIndex", "nprobe", NPROBE_GRID),
+    "ann_search:pipnn": ann_search_builder("PipnnIndex", "ef_search", EF_GRID),
     "ann_search:nndescent": ann_search_builder(
-        "NNDescentIndex", "ef_search", NND_EF_GRID, n_neighbors=NND_K_GRAPH
+        "NNDescentIndex", "epsilon", EPSILON_GRID, n_neighbors=NND_K_GRAPH
     ),
     "ann_search_gpu:exhaustive": ann_search_builder("ExhaustiveGpuIndex", None, [None]),
     "ann_search_gpu:ivf": ann_search_builder("IvfGpuIndex", "nprobe", NPROBE_GRID),
     # The four beam knobs are all-or-nothing; keep the default 3x iteration cap.
     "ann_search_gpu:cagra": ann_search_builder(
         "CagraGpuIndex",
+        lambda b: {"beam_width": b, "max_beam_iters": 3 * b},
+        BEAM_GRID,
+    ),
+    "ann_search_gpu:pipnn": ann_search_builder(
+        "PipnnGpuIndex",
         lambda b: {"beam_width": b, "max_beam_iters": 3 * b},
         BEAM_GRID,
     ),
@@ -343,11 +392,17 @@ METHODS: dict[str, Callable[[np.ndarray, int, str], Built]] = {
         lambda b: {"beam_width": b, "max_beam_iters": 3 * b},
         BEAM_GRID,
     ),
+    "ann_search_mlx:pipnn": ann_search_builder(
+        "PipnnMlxIndex",
+        lambda b: {"beam_width": b, "max_beam_iters": 3 * b},
+        BEAM_GRID,
+    ),
     "faiss:exhaustive": faiss_exhaustive,
     "hnswlib:hnsw": hnswlib_hnsw,
     "faiss:hnsw": faiss_hnsw,
     "usearch:hnsw": usearch_hnsw,
     "faiss_sq8:hnsw": faiss_hnsw_sq8,
+    "glass_sq8:hnsw": glass_hnsw_sq8,
     "annoy:annoy": annoy_annoy,
     "faiss:ivf": faiss_ivf,
     "pynndescent:nndescent": pynndescent_nndescent,

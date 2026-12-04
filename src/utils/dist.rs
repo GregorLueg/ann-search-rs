@@ -4654,6 +4654,68 @@ where
         ]
     }
 
+    /// Hint the cache to start loading row `id`, and its norm under cosine.
+    ///
+    /// For graph walks: gather a node's unvisited neighbours, call this on
+    /// each, then score them, so the random row loads overlap. A row of up to
+    /// 16 lines is fetched whole, a longer one only its first 8; the hardware
+    /// prefetcher streams the rest, and whole long rows measured slower.
+    ///
+    /// ### Params
+    ///
+    /// * `id` - Row index
+    #[inline(always)]
+    fn prefetch_row(&self, id: usize) {
+        let dim = self.dim();
+        let row = &self.vectors_flat()[id * dim..id * dim + dim];
+        let start = row.as_ptr() as usize & !63;
+        let end = row.as_ptr() as usize + std::mem::size_of_val(row);
+        let lines = (end - 1 - start) / 64 + 1;
+        let take = if lines <= 16 { lines } else { 8 };
+        for l in 0..take {
+            crate::utils::prefetch_read((start + l * 64) as *const u8);
+        }
+        if let Some(norm) = self.norms().get(id) {
+            crate::utils::prefetch_read(norm as *const T);
+        }
+    }
+
+    /// Distances from an external query to a list of gathered rows.
+    ///
+    /// Fours through [`Self::query_distances_4_gathered`], the tail one at a
+    /// time. Pairs with [`Self::prefetch_row`] in graph walks.
+    ///
+    /// ### Params
+    ///
+    /// * `query` - Query vector slice, length `dim`
+    /// * `ids` - Row indices
+    /// * `query_norm` - Pre-computed norm of the query vector (Cosine only)
+    /// * `metric` - Distance metric
+    /// * `out` - Cleared, then filled with one distance per id, in order
+    #[inline(always)]
+    fn query_distances_gathered(
+        &self,
+        query: &[T],
+        ids: &[usize],
+        query_norm: T,
+        metric: Dist,
+        out: &mut Vec<T>,
+    ) {
+        out.clear();
+        let mut chunks = ids.chunks_exact(4);
+        for c in &mut chunks {
+            let four = [c[0], c[1], c[2], c[3]];
+            out.extend(self.query_distances_4_gathered(query, four, query_norm, metric));
+        }
+        for &id in chunks.remainder() {
+            out.push(match metric {
+                Dist::SquaredEuclidean => self.euclidean_distance_to_query(id, query),
+                Dist::Cosine => self.cosine_distance_to_query(id, query, query_norm),
+                Dist::Manhattan => self.manhattan_distance_to_query(id, query),
+            });
+        }
+    }
+
     /// Distance from an external query to four gathered rows
     ///
     /// Batching four is worth more than the arithmetic it saves: a graph walk

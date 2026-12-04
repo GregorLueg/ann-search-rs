@@ -1,6 +1,6 @@
 [package]
 name = "ann-search-rs"
-version = "0.13.2"
+version = "0.14.0"
 edition = "2021"
 # Exposes `DEP_MLXC_AVAILABLE` to dependants' build scripts, see build.rs.
 links = "mlxc"
@@ -9,7 +9,7 @@ links = "mlxc"
 autobenches = false
 authors = ["Gregor Lueg <gregorlueg@me.com>"]
 license = "MIT"
-repository = "https://github.com/GregorLueg/ann-search-rs"
+repository = "https://github.com/bixverse/ann-search-rs"
 description = "Various vector search algorithms in Rust. Designed specifically for single cell & computational biology applications."
 keywords = ["vector-search", "nearest-neighbor", "knn", "hnsw", "similarity-search"]
 categories = [
@@ -159,6 +159,16 @@ path = "benches/bench_mlx_ivf.rs"
 required-features = ["gpu", "mlx", "synthetic"]
 
 [[example]]
+name = "make_synth_annb"
+path = "benches/make_synth_annb.rs"
+required-features = ["mlx", "synthetic"]
+
+[[example]]
+name = "bench_cagra_diag"
+path = "benches/bench_cagra_diag.rs"
+required-features = ["gpu", "mlx"]
+
+[[example]]
 name = "bench_mlx_cagra"
 path = "benches/bench_mlx_cagra.rs"
 required-features = ["gpu", "mlx", "synthetic"]
@@ -191,6 +201,10 @@ required-features = ["quantised"]
 
 [[example]]
 name = "gridsearch_hnsw_quantised"
+required-features = ["quantised"]
+
+[[example]]
+name = "gridsearch_zoom_sq"
 required-features = ["quantised"]
 
 [[example]]
@@ -248,6 +262,10 @@ required-features = ["binary", "quantised"]
 name = "gridsearch_rabitq_graphs"
 required-features = ["binary", "quantised"]
 
+[[example]]
+name = "gridsearch_saq"
+required-features = ["binary", "quantised"]
+
 #######################
 # Bench and profiling #
 #######################
@@ -273,12 +291,35 @@ name = "profile_kmeans"
 path = "benches/profile_kmeans.rs"
 
 [[example]]
+name = "profile_pipnn"
+path = "benches/profile_pipnn.rs"
+
+[[example]]
 name = "profile_vamana"
 path = "benches/profile_vamana.rs"
 
 [[example]]
+name = "profile_nnd_query"
+path = "benches/profile_nnd_query.rs"
+
+[[example]]
 name = "profile_pq_query"
 path = "benches/profile_pq_query.rs"
+required-features = ["quantised"]
+
+[[example]]
+name = "bench_saq"
+path = "benches/bench_saq.rs"
+required-features = ["binary"]
+
+[[example]]
+name = "profile_saq"
+path = "benches/profile_saq.rs"
+required-features = ["binary"]
+
+[[example]]
+name = "profile_zoom_sq"
+path = "benches/profile_zoom_sq.rs"
 required-features = ["quantised"]
 
 ##################

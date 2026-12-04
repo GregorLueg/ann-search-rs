@@ -3,6 +3,51 @@
 Changes to the `ann-search-rs` crate. The Python package `ann-search` has its
 own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
 
+## 0.14.0
+
+**Breaking**
+
+- `CagraGpuSearchParams::new()` and `CagraMlxSearchParams::new()` take a fifth
+  argument, `half_vectors`. `cagra_search_batch_gpu()` gains `vectors_half` and
+  `routed` arguments.
+- `query_nndescent_index()` and `query_nndescent_self()` take `epsilon:
+  Option<T>` in place of `ef_search`. The query walk is bounded by the kth
+  distance relaxed by `epsilon` and seeds from a single tree leaf. Results
+  differ at the same seed.
+
+**Features**
+
+- SAQ quantisation (`binary`): exhaustive, IVF and HNSW indices
+  (`build_exhaustive_index_saq()`, `build_ivf_index_saq()`,
+  `build_hnsw_saq_index()`, the last also needs `quantised`) with
+  `SaqParams`. Exhaustive and IVF can re-rank from the vector store.
+- ZoomSQ8 quantisation (`quantised`, experimental): IVF and HNSW indices on
+  8-bit codes of the residual to a k-means cell centroid, one step size per
+  cell, with vectors outside the grid stored exactly
+  (`build_ivf_zoom_sq8_index()`, `build_hnsw_zoom_sq_index()`, their query and
+  `_self` functions, and `IvfZoomSq8Index::query_batch()`).
+- PiPNN on wgpu and MLX: `build_pipnn_index_gpu()` / `_mlx()`, with
+  `query_pipnn_index_gpu()` / `_mlx()` and the `_self` variants. CPU build,
+  CAGRA beam search on the device.
+- The CAGRA beam search (NN-Descent and PiPNN on wgpu and MLX) can walk an
+  fp16 copy of the vectors and rescore the best candidates in f32
+  (`half_vectors`). By default the copy is made while it fits in 80% of the
+  device memory budget. Returned distances stay exact; results can differ at
+  the same seed.
+- Faster CAGRA search on wgpu (plane-wide kernel, query routing on the device)
+  and on MLX at dimensions 68 to 256. Results can differ at the same seed.
+- The NN-Descent index stores its rows in tree-leaf order, so its build and
+  queries are faster. Results can differ at the same seed.
+- Faster graph queries: the NN-Descent, HNSW-SQ8U, Vamana, NSG and
+  RNN-Descent walks prefetch each node's unvisited neighbours before scoring
+  them, and the float walks score them four at a time. HNSW-SQ8U results are
+  unchanged; the batched float kernels can round differently, so the others
+  can differ at the same seed.
+- Faster HNSW-SQ8U build, via the same prefetch in the construction walk.
+  Results are unchanged.
+- Faster batched queries and self-kNN on the IVF and kMkNN indices. Results
+  are unchanged.
+
 ## 0.13.2
 
 - New PiPNN graph index (`build_pipnn_index()`, `query_pipnn_index()`,

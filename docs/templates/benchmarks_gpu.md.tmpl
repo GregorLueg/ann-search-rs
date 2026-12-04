@@ -190,6 +190,15 @@ a linear-probing hash table for visited-node deduplication.
 * `n_entry_points`: Number of seed nodes per query for beam search. Defaults
   to 8. Entry points are sourced from a small Annoy forest (external queries)
   or from the kNN graph's closest neighbours (self-query).
+* `half_vectors`: Walk the beam on an fp16 copy of the vectors and rescore the
+  head of the beam in f32, so returned distances stay exact. `None` (the
+  default) makes the copy only while it keeps the device under 80% of its
+  memory budget.
+
+The `PiPNN-*` rows in the same tables build the PiPNN graph on the CPU
+(`build_pipnn_index_gpu`) and run this beam search over it, with the same
+beam widths. Same search, different graph: compare their build column
+against CAGRA's.
 
 <details>
 <summary><b>GPU NNDescent with CAGRA style pruning - Euclidean (Gaussian)</b>:</summary>

@@ -28,17 +28,25 @@ uv run bench.py summarise
 - **Matched builds:** HNSW at M = 16 and ef_construction = 200 (ann-search,
   hnswlib, faiss `IndexHNSWFlat`, usearch at `f32`); the same graph on uniform
   8-bit codes (ann-search `HnswSq8uIndex`, faiss `IndexHNSWSQ` with
-  `QT_8bit_uniform`), both building on the codes; Annoy at 50 trees (ann-search, annoy);
+  `QT_8bit_uniform`, glass HNSW at `R = 32`, `L = 200` with `SQ8U` and no
+  refine step), all building on the codes. glass has no macOS wheel, so it is
+  built from source (commit `d2296ec`) with `benchmarks/glass_macos.py` and runs its NEON
+  kernels, not the AVX-512 ones it is tuned for; Annoy at 50 trees (ann-search, annoy);
   NN-Descent graphs of degree 30 (ann-search, pynndescent); IVF at
   `nlist = sqrt(n)` (ann-search, faiss `IndexIVFFlat`), each with its own
   default training: 30 k-means iterations here, 10 in faiss, which is most of
-  the gap in IVF build time; exact search as the baseline (ann-search, faiss `IndexFlat`).
+  the gap in IVF build time; exact search as the baseline (ann-search, faiss `IndexFlat`); PiPNN at
+  its defaults (R = 32, `leaf_k` = 3), ann-search only, built on the CPU for
+  all three backends.
 - **Swept at query time:** `ef_search` 10 to 640 (NN-Descent to 2,560);
   Annoy `search_k` 500 to 250,000; `nprobe` 2 to 128; pynndescent `epsilon`
-  0 to 0.5; CAGRA `beam_width` 16 to 256.
+  0 to 0.5; CAGRA and the device PiPNN `beam_width` 16 to 256, with
+  `max_beam_iters` at 3x the width.
 - **Timing:** one build, then per sweep point an untimed 100-query warm-up and
   the median of three timed calls over all 10,000 queries. pynndescent's
   `prepare()` counts towards its build, and its numba JIT is warmed beforehand.
+  Its batch queries run in parallel (`parallel_batch_queries`, off by default)
+  whenever more than one thread is allowed.
 - **Memory:** every library and method runs in its own process, measured as
   the kernel's `phys_footprint` (what Activity Monitor shows; RSS on Linux).
   *Build peak* is the peak above the baseline before the training data was
@@ -56,13 +64,13 @@ uv run bench.py summarise
 
 - The bindings build with the `accelerate` feature, so on macOS exact search
   runs through Apple Accelerate. The other docs here run on faer.
-- `ann_search_gpu` rows are the wgpu indices (exhaustive, IVF, CAGRA) on the
+- `ann_search_gpu` rows are the wgpu indices (exhaustive, IVF, CAGRA, PiPNN) on the
   M1 Max's integrated GPU. Not apples to apples: they sit next to CPU
   libraries because wgpu runs on Metal, Vulkan and DX12, so no NVIDIA card is
   needed. Thread counts don't apply to them, so the 1-thread run leaves them
   out. Memory is unified here, so their footprint includes the device
   buffers.
-- `ann_search_mlx` rows are the same three indices on the experimental MLX
+- `ann_search_mlx` rows are the same four indices on the experimental MLX
   backend, which drives Metal directly. Apple Silicon only, and the binding has
   to be built with the `mlx` feature and mlx-c installed (`brew install
   mlx-c`); without it those entries fail to build. Same thread and memory

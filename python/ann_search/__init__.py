@@ -52,10 +52,12 @@ from .quantised import (
     ExhaustiveSq8Index,
     HnswRaBitQIndex,
     HnswSq8uIndex,
+    HnswZoomSqIndex,
     IvfBf16Index,
     IvfOpqIndex,
     IvfPqIndex,
     IvfSq8Index,
+    IvfZoomSq8Index,
     QgIndex,
     SoarOpqIndex,
     SoarPqIndex,
@@ -74,12 +76,14 @@ __all__ = [
     "HnswIndex",
     "HnswRaBitQIndex",
     "HnswSq8uIndex",
+    "HnswZoomSqIndex",
     "IndexIoError",
     "IvfBf16Index",
     "IvfIndex",
     "IvfOpqIndex",
     "IvfPqIndex",
     "IvfSq8Index",
+    "IvfZoomSq8Index",
     "KdTreeIndex",
     "KmknnIndex",
     "LshIndex",
@@ -114,6 +118,7 @@ if hasattr(_ann_search, "ExhaustiveGpu"):  # pragma: no cover - build-dependent
         CagraGpuIndex,
         ExhaustiveGpuIndex,
         IvfGpuIndex,
+        PipnnGpuIndex,
         knn_graph_nndescent_gpu,
     )
 
@@ -121,6 +126,7 @@ if hasattr(_ann_search, "ExhaustiveGpu"):  # pragma: no cover - build-dependent
         "CagraGpuIndex",
         "ExhaustiveGpuIndex",
         "IvfGpuIndex",
+        "PipnnGpuIndex",
         "knn_graph_nndescent_gpu",
     ]
 
@@ -130,6 +136,7 @@ if hasattr(_ann_search, "ExhaustiveMlx"):  # pragma: no cover - build-dependent
         CagraMlxIndex,
         ExhaustiveMlxIndex,
         IvfMlxIndex,
+        PipnnMlxIndex,
         knn_graph_nndescent_mlx,
     )
 
@@ -137,5 +144,6 @@ if hasattr(_ann_search, "ExhaustiveMlx"):  # pragma: no cover - build-dependent
         "CagraMlxIndex",
         "ExhaustiveMlxIndex",
         "IvfMlxIndex",
+        "PipnnMlxIndex",
         "knn_graph_nndescent_mlx",
     ]

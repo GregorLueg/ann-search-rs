@@ -19,8 +19,8 @@ use crate::quantised::sq8u_codec::*;
 use crate::quantised::uniform_quant::*;
 use crate::utils::graph_utils::*;
 use crate::utils::heap_structs::BoundedMaxHeap;
-use crate::utils::pack_knn_results;
 use crate::utils::verbosity::{BuildLog, QueryProgress};
+use crate::utils::{pack_knn_results, prefetch_read};
 
 ////////////////////////
 // HnswQuantisedIndex //
@@ -88,7 +88,12 @@ where
     ///
     /// The built index
     pub fn from_codec(codec: C, params: &GraphBuildParams) -> Self {
-        let (graph, hierarchy) = Self::build_topology(&codec, params, |a, b| codec.score_sym(a, b));
+        let (graph, hierarchy) = build_hierarchical_graph_prefetch::<T, _, _>(
+            codec.n(),
+            params,
+            |a, b| codec.score_sym(a, b),
+            |id| codec.prefetch(id),
+        );
         Self::from_parts(codec, graph, hierarchy, params)
     }
 
@@ -172,7 +177,26 @@ where
         ef_search: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         let encoded = self.codec.encode_query(query)?;
+        Ok(self.query_encoded(&encoded, k, ef_search))
+    }
 
+    /// Walk the graph for a prepared query.
+    ///
+    /// ### Params
+    ///
+    /// * `encoded` - Prepared query state
+    /// * `k` - Number of neighbours to return
+    /// * `ef_search` - Beam width
+    ///
+    /// ### Returns
+    ///
+    /// Tuple of `(indices, distances)`, nearest first
+    fn query_encoded(
+        &self,
+        encoded: &C::Query,
+        k: usize,
+        ef_search: usize,
+    ) -> (Vec<usize>, Vec<T>) {
         T::with_search_state(|state| {
             state.reset(self.n);
             let ef = ef_search.max(k).max(1);
@@ -180,23 +204,23 @@ where
             if self.codec.two_tier() {
                 let entry = self
                     .hierarchy
-                    .descend(|id| OrderedFloat(self.codec.score_coarse(&encoded, id).0));
+                    .descend(|id| OrderedFloat(self.codec.score_coarse(encoded, id).0));
                 let mut top = BoundedMaxHeap::new(k.max(1));
-                self.search_base_layer_two_tier(&encoded, entry, ef, &mut top, state);
+                self.search_base_layer_two_tier(encoded, entry, ef, &mut top, state);
                 top.sort();
                 let distances = top
                     .dists()
                     .iter()
                     .map(|&d| self.codec.finalise(d))
                     .collect();
-                return Ok((top.ids().to_vec(), distances));
+                return (top.ids().to_vec(), distances);
             }
 
             let entry = self
                 .hierarchy
-                .descend(|id| OrderedFloat(self.codec.score(&encoded, id)));
+                .descend(|id| OrderedFloat(self.codec.score(encoded, id)));
 
-            self.search_base_layer(&encoded, entry, ef, state);
+            self.search_base_layer(encoded, entry, ef, state);
 
             state.results.sort();
             let (dists, ids) = (state.results.dists(), state.results.ids());
@@ -208,7 +232,7 @@ where
                 .map(|&d| self.codec.finalise(d))
                 .collect();
 
-            Ok((indices, distances))
+            (indices, distances)
         })
     }
 
@@ -311,23 +335,33 @@ where
 
         // Infinity until the heap fills, so no separate "not yet full" arm.
         let mut furthest = state.results.threshold();
+        let mut pending: Vec<usize> = Vec::with_capacity(self.graph.degree());
 
         while let Some(Reverse((current_dist, current_id))) = state.candidates.pop() {
             if current_dist.0 > furthest {
                 break;
             }
 
+            // Every unvisited neighbour gets scored, so gathering them first
+            // changes no result; it lets all their row loads fly at once.
+            if let Some(Reverse((_, next))) = state.candidates.peek() {
+                prefetch_read(self.graph.neighbours(*next).as_ptr());
+            }
+            pending.clear();
             for &neighbour in self.graph.neighbours(current_id) {
                 if neighbour == u32::MAX {
                     break;
                 }
                 let neighbour_id = neighbour as usize;
-
                 if state.is_visited(neighbour_id) {
                     continue;
                 }
                 state.mark_visited(neighbour_id);
+                self.codec.prefetch(neighbour_id);
+                pending.push(neighbour_id);
+            }
 
+            for &neighbour_id in &pending {
                 let d = self.codec.score(encoded, neighbour_id);
                 if d < furthest {
                     state
@@ -509,6 +543,9 @@ where
         k: usize,
         ef_search: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
+        if let Some(encoded) = self.codec.encode_stored(id) {
+            return Ok(self.query_encoded(&encoded, k, ef_search));
+        }
         T::with_search_state(|state| {
             state.reset(self.n);
 
@@ -558,23 +595,32 @@ where
         state.results.push(entry_dist, entry_node);
 
         let mut furthest = state.results.threshold();
+        let mut pending: Vec<usize> = Vec::with_capacity(self.graph.degree());
 
         while let Some(Reverse((current_dist, current_id))) = state.candidates.pop() {
             if current_dist.0 > furthest {
                 break;
             }
 
+            // Same gather-then-score as `search_base_layer`.
+            if let Some(Reverse((_, next))) = state.candidates.peek() {
+                prefetch_read(self.graph.neighbours(*next).as_ptr());
+            }
+            pending.clear();
             for &neighbour in self.graph.neighbours(current_id) {
                 if neighbour == u32::MAX {
                     break;
                 }
                 let neighbour_id = neighbour as usize;
-
                 if state.is_visited(neighbour_id) {
                     continue;
                 }
                 state.mark_visited(neighbour_id);
+                self.codec.prefetch(neighbour_id);
+                pending.push(neighbour_id);
+            }
 
+            for &neighbour_id in &pending {
                 let d = self.codec.score_sym(id, neighbour_id);
                 if d < furthest {
                     state
@@ -902,13 +948,23 @@ mod tests {
         )
         .unwrap();
 
+        // Recall in the codec's own space, ties counted as hits. Against the
+        // float truth the codes tie, and which tied id a walk returns is luck,
+        // so a narrow beam could beat a wide one by a hit or two.
+        let codec = index.codec();
         let recall_at = |ef: usize| {
             let mut hits = 0usize;
             for i in 0..50 {
                 let q = &data[i * dim..(i + 1) * dim];
-                let truth = brute_force(&data, n, dim, q, k);
+                let encoded = codec.encode_query(q).unwrap();
+                let mut scores: Vec<f32> = (0..n).map(|j| codec.score(&encoded, j)).collect();
+                scores.sort_by(f32::total_cmp);
+                let kth = scores[k - 1];
                 let (got, _) = index.query(q, k, ef).unwrap();
-                hits += got.iter().filter(|id| truth.contains(id)).count();
+                hits += got
+                    .iter()
+                    .filter(|&&id| codec.score(&encoded, id) <= kth)
+                    .count();
             }
             hits as f64 / (50 * k) as f64
         };

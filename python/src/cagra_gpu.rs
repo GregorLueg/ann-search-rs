@@ -22,37 +22,48 @@ use pyo3::prelude::*;
 use crate::dispatch::QueryOut;
 use crate::gpu_handle::{default_device, f32_array, gpu_handle};
 
-/// Assemble [`CagraGpuSearchParams`] from the four beam knobs.
+/// Assemble [`CagraGpuSearchParams`] from the beam knobs.
 ///
 /// ### Params
 ///
+/// * `k` - Neighbours asked for, used to size the beam when only
+///   `half_vectors` is set.
 /// * `beam_width` - Width of the search beam. The main recall knob.
-/// * `max_beam_iters` - Iteration cap. Rule of thumb is 2-3x the beam width.
+/// * `max_beam_iters` - Iteration cap.
 /// * `n_entry_points` - Entry points into the graph.
-/// * `expand_per_iter` - Extra neighbours explored per iteration, usually 1-4.
+/// * `expand_per_iter` - Neighbours explored per iteration.
+/// * `half_vectors` - Walk on an fp16 copy of the vectors, or `None` to let
+///   the library decide from the device memory budget.
 ///
 /// ### Returns
 ///
-/// `None` when no knob was touched, so the library sizes the beam from `k`
-/// instead of taking a half-specified struct.
-fn cagra_params(
+/// `None` when no knob was touched, so the library sizes the beam from `k`.
+/// `half_vectors` alone keeps that sizing rather than switching the other
+/// four to their flat constants.
+pub(crate) fn cagra_params(
+    k: usize,
     beam_width: Option<usize>,
     max_beam_iters: Option<usize>,
     n_entry_points: Option<usize>,
     expand_per_iter: Option<usize>,
+    half_vectors: Option<bool>,
 ) -> Option<CagraGpuSearchParams> {
     if beam_width.is_none()
         && max_beam_iters.is_none()
         && n_entry_points.is_none()
         && expand_per_iter.is_none()
     {
-        return None;
+        return half_vectors.map(|h| CagraGpuSearchParams {
+            half_vectors: Some(h),
+            ..CagraGpuSearchParams::from_k(k)
+        });
     }
     Some(CagraGpuSearchParams::new(
         beam_width,
         max_beam_iters,
         n_entry_points,
         expand_per_iter,
+        half_vectors,
     ))
 }
 
@@ -136,6 +147,8 @@ gpu_handle!(PyCagraGpu, NNDescentGpu, "CagraGpu", {
     /// * `max_beam_iters` - Iteration cap, or `None`.
     /// * `n_entry_points` - Graph entry points, or `None`.
     /// * `expand_per_iter` - Neighbours explored per iteration, or `None`.
+    /// * `half_vectors` - fp16 walk with f32 rescoring, or `None` to decide
+    ///   from the device memory budget.
     /// * `return_distance` - Skips the copy into numpy, not the computation.
     /// * `verbose` - `0` quiet, `1` normal, `2` detailed. Prints to the process
     ///   stdout, not `sys.stdout`.
@@ -145,7 +158,7 @@ gpu_handle!(PyCagraGpu, NNDescentGpu, "CagraGpu", {
     /// `(indices, distances)`, dense and padded. See [`QueryOut`].
     #[pyo3(signature = (
         q, k, *, beam_width = None, max_beam_iters = None, n_entry_points = None,
-        expand_per_iter = None, return_distance = true, verbose = 0
+        expand_per_iter = None, half_vectors = None, return_distance = true, verbose = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
@@ -156,13 +169,21 @@ gpu_handle!(PyCagraGpu, NNDescentGpu, "CagraGpu", {
         max_beam_iters: Option<usize>,
         n_entry_points: Option<usize>,
         expand_per_iter: Option<usize>,
+        half_vectors: Option<bool>,
         return_distance: bool,
         verbose: usize,
     ) -> PyResult<QueryOut<'py>> {
         let py = slf.py();
         let a = f32_array!(q);
         let (data, n, dim) = crate::convert::flat(&a)?;
-        let params = cagra_params(beam_width, max_beam_iters, n_entry_points, expand_per_iter);
+        let params = cagra_params(
+            k,
+            beam_width,
+            max_beam_iters,
+            n_entry_points,
+            expand_per_iter,
+            half_vectors,
+        );
         let mut guard = slf.borrow_mut();
         let idx = &mut guard.inner;
         let (ids, dists) = py
@@ -195,6 +216,8 @@ gpu_handle!(PyCagraGpu, NNDescentGpu, "CagraGpu", {
     /// * `max_beam_iters` - Iteration cap, or `None`.
     /// * `n_entry_points` - Graph entry points, or `None`.
     /// * `expand_per_iter` - Neighbours explored per iteration, or `None`.
+    /// * `half_vectors` - fp16 walk with f32 rescoring, or `None` to decide
+    ///   from the device memory budget.
     /// * `return_distance` - Skips the copy into numpy, not the computation.
     /// * `verbose` - `0` quiet, `1` normal, `2` detailed. Prints to the process
     ///   stdout, not `sys.stdout`.
@@ -204,7 +227,7 @@ gpu_handle!(PyCagraGpu, NNDescentGpu, "CagraGpu", {
     /// `(indices, distances)` for every indexed point. See [`QueryOut`].
     #[pyo3(signature = (
         k, *, beam_width = None, max_beam_iters = None, n_entry_points = None,
-        expand_per_iter = None, return_distance = true, verbose = 0
+        expand_per_iter = None, half_vectors = None, return_distance = true, verbose = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn query_self<'py>(
@@ -214,11 +237,19 @@ gpu_handle!(PyCagraGpu, NNDescentGpu, "CagraGpu", {
         max_beam_iters: Option<usize>,
         n_entry_points: Option<usize>,
         expand_per_iter: Option<usize>,
+        half_vectors: Option<bool>,
         return_distance: bool,
         verbose: usize,
     ) -> PyResult<QueryOut<'py>> {
         let py = slf.py();
-        let params = cagra_params(beam_width, max_beam_iters, n_entry_points, expand_per_iter);
+        let params = cagra_params(
+            k,
+            beam_width,
+            max_beam_iters,
+            n_entry_points,
+            expand_per_iter,
+            half_vectors,
+        );
         let mut guard = slf.borrow_mut();
         let idx = &mut guard.inner;
         let (ids, dists) = py
@@ -289,12 +320,13 @@ mod tests {
 
     #[test]
     fn test_untouched_knobs_defer_to_the_library() {
-        assert!(cagra_params(None, None, None, None).is_none());
+        assert!(cagra_params(10, None, None, None, None, None).is_none());
     }
 
     #[test]
     fn test_one_knob_forces_a_params_struct() {
-        let params = cagra_params(Some(64), None, None, None).expect("beam width forces a struct");
+        let params =
+            cagra_params(10, Some(64), None, None, None, None).expect("beam width forces a struct");
         assert_eq!(params.beam_width, Some(64));
         assert_eq!(params.max_beam_iters, None);
     }

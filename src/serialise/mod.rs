@@ -587,7 +587,8 @@ mod tests {
         use crate::quantised::hnsw_quantised::index::HnswSq8uIndex;
         use crate::quantised::{
             exhaustive_bf16::*, exhaustive_opq::*, exhaustive_pq::*, exhaustive_sq8::*,
-            ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, soar_opq::*, soar_pq::*,
+            ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, ivf_zoom_sq8::*, soar_opq::*,
+            soar_pq::*, zoom_sq_codec::*,
         };
 
         /// Subspaces for the product-quantised fixtures. `DIM` must be
@@ -779,6 +780,54 @@ mod tests {
             |m| build_hnsw_sq8u_index(m, 8, 32, "euclidean", 1, None, Verbosity::Quiet).unwrap(),
             |i, q| unwrap_knn(query_hnsw_sq8u_index(q, i, K, 32, true, Verbosity::Quiet))
         );
+
+        round_trip!(
+            test_round_trip_ivf_zoom_sq8,
+            IvfZoomSq8Index<f32>,
+            |m| build_ivf_zoom_sq8_index(
+                m,
+                Some(NLIST),
+                None,
+                "euclidean",
+                1,
+                None,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_ivf_zoom_sq8_index(
+                q,
+                i,
+                K,
+                Some(NLIST),
+                true,
+                Verbosity::Quiet
+            ))
+        );
+
+        round_trip!(
+            test_round_trip_hnsw_zoom_sq8,
+            HnswZoomSqIndex<f32>,
+            |m| build_hnsw_zoom_sq_index(
+                m,
+                8,
+                32,
+                "euclidean",
+                Some(NLIST),
+                None,
+                false,
+                1,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_hnsw_zoom_sq_index(
+                q,
+                i,
+                K,
+                32,
+                true,
+                Verbosity::Quiet
+            ))
+        );
     }
 
     // -- binary --
@@ -791,9 +840,11 @@ mod tests {
 
         use crate::binary::exhaustive_binary::*;
         use crate::binary::exhaustive_rabitq::*;
+        use crate::binary::exhaustive_saq::*;
         use crate::binary::exhaustive_tq::*;
         use crate::binary::ivf_binary::*;
         use crate::binary::ivf_rabitq::*;
+        use crate::binary::ivf_saq::*;
         use crate::binary::ivf_tq::*;
         use crate::binary::qg::*;
         use crate::binary::vec_store::{VectorStore, VECTORS_FILE};
@@ -932,6 +983,57 @@ mod tests {
             |m| build_qg_index(m, 32, 64, None, 1.2, 1.2, "euclidean", 1, Verbosity::Quiet)
                 .unwrap(),
             |i, q| unwrap_knn(query_qg_index(q, i, K, 64, true, Verbosity::Quiet))
+        );
+
+        round_trip!(
+            test_round_trip_exhaustive_saq,
+            ExhaustiveIndexSaq<f32>,
+            |m| build_exhaustive_index_saq(
+                m,
+                None,
+                "euclidean",
+                1,
+                false,
+                NO_PATH,
+                StoreEncoding::Full,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_exhaustive_index_saq(
+                q,
+                i,
+                K,
+                None,
+                true,
+                Verbosity::Quiet
+            ))
+        );
+
+        round_trip!(
+            test_round_trip_ivf_saq,
+            IvfIndexSaq<f32>,
+            |m| build_ivf_index_saq(
+                m,
+                Some(NLIST),
+                None,
+                None,
+                "euclidean",
+                1,
+                false,
+                NO_PATH,
+                StoreEncoding::Full,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_ivf_index_saq(
+                q,
+                i,
+                K,
+                Some(NLIST),
+                None,
+                true,
+                Verbosity::Quiet
+            ))
         );
 
         round_trip!(
@@ -1245,6 +1347,57 @@ mod tests {
                 K,
                 Some(NLIST),
                 true,
+                Some(RERANK_FACTOR),
+                true,
+                Verbosity::Quiet
+            ))
+        );
+
+        store_round_trip!(
+            test_store_round_trip_exhaustive_saq,
+            ExhaustiveIndexSaq<f32>,
+            |m, p| build_exhaustive_index_saq(
+                m,
+                None,
+                "euclidean",
+                1,
+                true,
+                Some(p),
+                StoreEncoding::Full,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_exhaustive_index_saq(
+                q,
+                i,
+                K,
+                Some(RERANK_FACTOR),
+                true,
+                Verbosity::Quiet
+            ))
+        );
+
+        store_round_trip!(
+            test_store_round_trip_ivf_saq,
+            IvfIndexSaq<f32>,
+            |m, p| build_ivf_index_saq(
+                m,
+                Some(NLIST),
+                None,
+                None,
+                "euclidean",
+                1,
+                true,
+                Some(p),
+                StoreEncoding::Full,
+                Verbosity::Quiet
+            )
+            .unwrap(),
+            |i, q| unwrap_knn(query_ivf_index_saq(
+                q,
+                i,
+                K,
+                Some(NLIST),
                 Some(RERANK_FACTOR),
                 true,
                 Verbosity::Quiet
@@ -1999,6 +2152,27 @@ mod tests {
             .0
     );
 
+    #[cfg(feature = "quantised")]
+    self_round_trip!(
+        test_self_round_trip_hnsw_zoom_sq8,
+        crate::quantised::zoom_sq_codec::HnswZoomSqIndex<f32>,
+        |m| build_hnsw_zoom_sq_index(
+            m,
+            8,
+            32,
+            "euclidean",
+            None,
+            None,
+            false,
+            1,
+            Verbosity::Quiet
+        )
+        .unwrap(),
+        |i| query_hnsw_zoom_sq_self(i, K, 32, false, Verbosity::Quiet)
+            .unwrap()
+            .0
+    );
+
     /// Two indices sharing a `KIND` would cross-load straight past the header
     /// check, so the tags have to stay distinct.
     #[test]
@@ -2025,11 +2199,14 @@ mod tests {
             use crate::quantised::hnsw_quantised::index::HnswSq8uIndex;
             use crate::quantised::{
                 exhaustive_bf16::*, exhaustive_opq::*, exhaustive_pq::*, exhaustive_sq8::*,
-                ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, soar_opq::*, soar_pq::*,
+                ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, ivf_zoom_sq8::*, soar_opq::*,
+                soar_pq::*, zoom_sq_codec::*,
             };
 
             kinds.extend([
                 <HnswSq8uIndex<f32> as IndexIo>::KIND,
+                <HnswZoomSqIndex<f32> as IndexIo>::KIND,
+                <IvfZoomSq8Index<f32> as IndexIo>::KIND,
                 <SoarPqIndex<f32> as IndexIo>::KIND,
                 <SoarOpqIndex<f32> as IndexIo>::KIND,
                 <ExhaustiveIndexBf16<f32> as IndexIo>::KIND,
@@ -2046,8 +2223,8 @@ mod tests {
         #[cfg(feature = "binary")]
         {
             use crate::binary::{
-                exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_tq::*, ivf_binary::*,
-                ivf_rabitq::*, ivf_tq::*, qg::*,
+                exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_saq::*, exhaustive_tq::*,
+                ivf_binary::*, ivf_rabitq::*, ivf_saq::*, ivf_tq::*, qg::*,
             };
 
             kinds.extend([
@@ -2056,13 +2233,18 @@ mod tests {
                 <IvfIndexBinary<f32> as IndexIo>::KIND,
                 <ExhaustiveIndexRaBitQ<f32> as IndexIo>::KIND,
                 <IvfIndexRaBitQ<f32> as IndexIo>::KIND,
+                <IvfIndexSaq<f32> as IndexIo>::KIND,
+                <ExhaustiveIndexSaq<f32> as IndexIo>::KIND,
                 <TurboQuantExhaustive<f32> as IndexIo>::KIND,
                 <IvfTurboQuant<f32> as IndexIo>::KIND,
             ]);
         }
 
         #[cfg(all(feature = "binary", feature = "quantised"))]
-        kinds.push(<crate::binary::rabitq::codec::HnswRaBitQIndex<f32> as IndexIo>::KIND);
+        kinds.extend([
+            <crate::binary::rabitq::codec::HnswRaBitQIndex<f32> as IndexIo>::KIND,
+            <crate::binary::saq::codec::HnswSaqIndex<f32> as IndexIo>::KIND,
+        ]);
 
         let total = kinds.len();
         kinds.sort_unstable();

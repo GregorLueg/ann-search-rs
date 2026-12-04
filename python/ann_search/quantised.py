@@ -30,8 +30,8 @@ Measure the recall before committing to any of them. On the benchmark runs the
 codec cost is much larger than these classes used to admit, and it is worst on
 cosine. See the benchmark tables for [quantised][1] and [RaBitQ][2] numbers.
 
-[1]: https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_quantised.md
-[2]: https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_binary.md
+[1]: https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_quantised.md
+[2]: https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_binary.md
 """
 
 from __future__ import annotations
@@ -356,6 +356,80 @@ class IvfSq8Index(_BaseQuantisedIndex):
         )
 
 
+class IvfZoomSq8Index(_BaseQuantisedIndex):
+    """`IvfIndex` with each list held as 8-bit codes of the residual to its
+    centroid, one step size per cell (ZoomSQ8).
+
+    The grid sits at the cell's own scale rather than spanning the whole
+    dataset, so it resolves neighbours that a global 8-bit grid rounds
+    together. Vectors that do not fit their cell's grid are kept exactly
+    instead of being clipped. Experimental.
+
+    Args:
+        n_neighbors: Neighbours per query, and the default ``k`` for
+            `kneighbors`.
+        metric: ``"euclidean"``/``"l2"``, ``"sqeuclidean"`` or ``"cosine"``.
+        nlist: Voronoi cells. ``None`` defaults to ``sqrt(n)``.
+        nprobe: Cells visited per query, the recall knob. ``None`` defaults to
+            ``sqrt(nlist)``. Search-time.
+        kmeans_algorithm: ``"emeans"`` (default) or ``"lloyd"``.
+        kmeans_epochs: Passes over the training sample under e-means. ``None``
+            uses the crate default. e-means only.
+        kmeans_iters: Lloyd's only. ``None`` defaults to 30.
+        kmeans_balanced: Lloyd's only. Reseed starved centroids each iteration.
+        step_trim: Fraction of each cell's pooled ``|residual|`` values allowed
+            past the code range. Larger gives a finer grid and more exactly
+            stored vectors. ``None`` uses the crate default.
+        seed: Fixes k-means initialisation.
+        verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Prints to the
+            process stdout, not ``sys.stdout``.
+    """
+
+    _HANDLE = _core.IvfZoomSq8
+    _SEARCH_KNOBS: ClassVar[tuple[str, ...]] = ("nprobe",)
+
+    @beartype
+    def __init__(
+        self,
+        n_neighbors: int = 15,
+        metric: str = "euclidean",
+        nlist: int | None = None,
+        nprobe: int | None = None,
+        kmeans_algorithm: str = "emeans",
+        kmeans_epochs: int | float | None = None,
+        kmeans_iters: int | None = None,
+        kmeans_balanced: bool = False,
+        step_trim: float | None = None,
+        seed: int = 42,
+        verbose: int = 0,
+    ) -> None:
+        self.n_neighbors = n_neighbors
+        self.metric = metric
+        self.nlist = nlist
+        self.nprobe = nprobe
+        self.kmeans_algorithm = kmeans_algorithm
+        self.kmeans_epochs = kmeans_epochs
+        self.kmeans_iters = kmeans_iters
+        self.kmeans_balanced = kmeans_balanced
+        self.step_trim = step_trim
+        self.seed = seed
+        self.verbose = verbose
+
+    def _build(self, x: np.ndarray) -> Any:
+        return _core.IvfZoomSq8.build(
+            x,
+            metric=self._core_metric,
+            nlist=self.nlist,
+            kmeans_algorithm=self.kmeans_algorithm,
+            kmeans_epochs=self.kmeans_epochs,
+            kmeans_iters=self.kmeans_iters,
+            kmeans_balanced=self.kmeans_balanced,
+            step_trim=self.step_trim,
+            seed=self.seed,
+            verbose=self.verbose,
+        )
+
+
 class HnswSq8uIndex(_BaseQuantisedIndex):
     """`HnswIndex` built *and* searched entirely on 8-bit codes.
 
@@ -427,6 +501,73 @@ class HnswSq8uIndex(_BaseQuantisedIndex):
             metric=self._core_metric,
             quant_drop_ratio=self.quant_drop_ratio,
             quant_sample_rows=self.quant_sample_rows,
+            seed=self.seed,
+            verbose=self.verbose,
+        )
+
+
+class HnswZoomSqIndex(_BaseQuantisedIndex):
+    """`HnswIndex` searched on cell-residual 8-bit codes (ZoomSQ8).
+
+    The graph is linked on exact distances, then the vectors are stored as
+    8-bit codes of their residual to a k-means cell centroid, one step size per
+    cell, and the floats are dropped. Vectors that do not fit their cell's grid
+    are kept exactly. Experimental.
+
+    Args:
+        n_neighbors: Neighbours per query, and the default ``k`` for
+            `kneighbors`.
+        metric: ``"euclidean"``/``"l2"``, ``"sqeuclidean"`` or ``"cosine"``.
+        m: Edges per node on the upper layers; the base layer gets ``2 * m``.
+        ef_construction: Candidate list size during insertion.
+        ef_search: Beam width at query time, the recall knob. Search-time.
+        nlist: Cells for the codes. ``None`` defaults to ``sqrt(n)``.
+        step_trim: Fraction of each cell's pooled ``|residual|`` values allowed
+            past the code range. ``None`` uses the crate default.
+        int_query: Score on the query rounded to ``i16`` instead of the float
+            query.
+        seed: Fixes the level assignment and the k-means initialisation.
+        verbose: ``0`` quiet, ``1`` normal, ``2`` detailed. Prints to the
+            process stdout, not ``sys.stdout``.
+    """
+
+    _HANDLE = _core.HnswZoomSq
+    _SEARCH_KNOBS: ClassVar[tuple[str, ...]] = ("ef_search",)
+
+    @beartype
+    def __init__(
+        self,
+        n_neighbors: int = 15,
+        metric: str = "euclidean",
+        m: int = 16,
+        ef_construction: int = 200,
+        ef_search: int = 100,
+        nlist: int | None = None,
+        step_trim: float | None = None,
+        int_query: bool = False,
+        seed: int = 42,
+        verbose: int = 0,
+    ) -> None:
+        self.n_neighbors = n_neighbors
+        self.metric = metric
+        self.m = m
+        self.ef_construction = ef_construction
+        self.ef_search = ef_search
+        self.nlist = nlist
+        self.step_trim = step_trim
+        self.int_query = int_query
+        self.seed = seed
+        self.verbose = verbose
+
+    def _build(self, x: np.ndarray) -> Any:
+        return _core.HnswZoomSq.build(
+            x,
+            m=self.m,
+            ef_construction=self.ef_construction,
+            metric=self._core_metric,
+            nlist=self.nlist,
+            step_trim=self.step_trim,
+            int_query=self.int_query,
             seed=self.seed,
             verbose=self.verbose,
         )

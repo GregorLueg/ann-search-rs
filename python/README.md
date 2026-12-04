@@ -1,20 +1,20 @@
 [![PyPI](https://img.shields.io/pypi/v/ann-search.svg)](https://pypi.org/project/ann-search/)
-[![Docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://gregorlueg.github.io/ann-search-rs/api/indices/)
-[![CI](https://github.com/GregorLueg/ann-search-rs/actions/workflows/python-test.yml/badge.svg)](https://github.com/GregorLueg/ann-search-rs/actions/workflows/python-test.yml)
+[![Docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://bixverse.github.io/ann-search-rs/api/indices/)
+[![CI](https://github.com/bixverse/ann-search-rs/actions/workflows/python-test.yml/badge.svg)](https://github.com/bixverse/ann-search-rs/actions/workflows/python-test.yml)
 
 # ann-search
 
-Python bindings for [`ann-search-rs`](https://github.com/GregorLueg/ann-search-rs):
+Python bindings for [`ann-search-rs`](https://github.com/bixverse/ann-search-rs):
 approximate nearest-neighbour search built for single-cell and computational
 biology workloads. The Rust crate does the work. This is a thin scikit-learn
 shaped layer over it.
 
-**Documentation: <https://gregorlueg.github.io/ann-search-rs/>**
+**Documentation: <https://bixverse.github.io/ann-search-rs/>**
 
 This package versions separately from the Rust crate. Changes here are in
-[`python/CHANGELOG.md`](https://github.com/GregorLueg/ann-search-rs/blob/main/python/CHANGELOG.md);
+[`python/CHANGELOG.md`](https://github.com/bixverse/ann-search-rs/blob/main/python/CHANGELOG.md);
 the crate's are in
-[`CHANGELOG.md`](https://github.com/GregorLueg/ann-search-rs/blob/main/CHANGELOG.md).
+[`CHANGELOG.md`](https://github.com/bixverse/ann-search-rs/blob/main/CHANGELOG.md).
 
 ## Install
 
@@ -85,7 +85,7 @@ fall, so there's no reason to go higher.
 
 ## Quantised
 
-Thirteen more estimators over compressed vectors, for when memory is the binding
+Fifteen more estimators over compressed vectors, for when memory is the binding
 constraint. Distances from these are the codec's estimate rather than the
 distance (bar `QgIndex`), and none of them support Manhattan.
 
@@ -100,6 +100,8 @@ it is worst on cosine. See [Quantised](docs/quantised.md).
 | `ExhaustiveSq8Index` | Brute force on 8-bit codes. 3.5x smaller at 32D, 3.9x at 128D. Slower than the float scan at 32D. |
 | `IvfSq8Index` | `IvfIndex` on 8-bit codes. |
 | `HnswSq8uIndex` | HNSW built *and* searched on 8-bit codes. The usual starting point. Faster to build and query; costs 0.07 recall on Euclidean, 0.26+ on cosine. |
+| `IvfZoomSq8Index` | `IvfIndex` on 8-bit codes of the residual to each cell, one step size per cell. For low-dimensional embeddings: recall@15 0.977 against `IvfSq8Index`'s 0.904 on a 500k x 32 PCA embedding. Experimental. |
+| `HnswZoomSqIndex` | HNSW linked on exact distances, then searched on the same cell-residual codes. 0.97+ against `HnswSq8uIndex`'s 0.91 on the same data. Experimental. |
 | `ExhaustivePqIndex` | Product quantisation, `m` bytes per vector. |
 | `IvfPqIndex` | IVF plus PQ, codes learned on the cell residual. |
 | `ExhaustiveOpqIndex` | PQ with a learned rotation in front. |
@@ -115,7 +117,7 @@ when they land.
 
 ## GPU
 
-Three more estimators. They ship in the ordinary wheel: there's no separate
+Four more estimators. They ship in the ordinary wheel: there's no separate
 package and no extra to ask for.
 
 | Class | Notes |
@@ -123,6 +125,7 @@ package and no extra to ask for.
 | `ExhaustiveGpuIndex` | Brute force on the device. Exact, and cheap ground truth. |
 | `IvfGpuIndex` | k-means and vectors both resident. Bounded by device memory. |
 | `CagraGpuIndex` | NN-Descent on device, pruned to a CAGRA graph, beam-searched. |
+| `PipnnGpuIndex` | PiPNN graph built on the CPU, beam-searched on the device. Thread-safe queries, unlike `CagraGpuIndex`. |
 
 ```python
 import ann_search as ann
@@ -152,7 +155,7 @@ Three differences from the CPU estimators, all forced by the backend:
 - **No persistence.** These hold device buffers and sit outside the crate's
   `serialise` feature, so `save`, `load` and pickle raise `NotImplementedError`.
   Rebuild instead.
-- **No Manhattan**, on any of the three.
+- **No Manhattan**, on any of the four.
 
 A fitted `CagraGpuIndex` is also the one index here that is not safe to query
 from two threads at once: the beam search memoises its graph upload behind a
@@ -177,10 +180,10 @@ raises with an explanation. Everything on the CPU side is untouched.
 
 ### MLX on Apple Silicon (experimental)
 
-`ExhaustiveMlxIndex`, `IvfMlxIndex` and `CagraMlxIndex` run on Metal through
-MLX instead of wgpu. Same recall, faster at every step: on an M1 Max with 150k
-cell embeddings in 128 dimensions, exhaustive self-kNN goes 4.5 s to 1.2 s and
-CAGRA queries 132 ms to 43 ms. Full table in
+`ExhaustiveMlxIndex`, `IvfMlxIndex`, `CagraMlxIndex` and `PipnnMlxIndex` run on
+Metal through MLX instead of wgpu. Same recall, faster at every step: on an M1
+Max with 150k cell embeddings in 128 dimensions, exhaustive self-kNN goes 4.5 s
+to 1.2 s and CAGRA queries 132 ms to 43 ms. Full table in
 [GPU](docs/gpu.md#mlx-on-apple-silicon-experimental). Not in the wheel, since
 MLX's C API isn't on PyPI. Build from source:
 

@@ -1,6 +1,6 @@
 # Quantised indices
 
-Thirteen more estimators, almost all of them the same indices you already have
+Fifteen more estimators, almost all of them the same indices you already have
 over compressed vectors. They exist for one reason: memory. A float32 index
 stores `dim` floats per vector, and on a few million cells at 512 dimensions
 that stops being a rounding error. `QgIndex` is the odd one out and spends its
@@ -81,6 +81,43 @@ Two knobs worth knowing. `quant_drop_ratio` trims a fraction from each tail of
 every dimension before the range is fixed, so a handful of outliers can't
 stretch the range and waste code levels. `quant_sample_rows` caps how many rows
 the calibration looks at.
+
+### ZoomSQ8
+
+`IvfZoomSq8Index`, `HnswZoomSqIndex`. Experimental.
+
+SQ8 with the grid moved. Every vector is coded as its residual to a k-means
+cell centroid, one byte per dimension, on a grid with one step size per cell
+set from that cell's own spread. A dense cell gets a fine grid and a sparse
+one a coarse grid, so the rounding noise stays small next to the gaps between
+neighbours everywhere. A global grid has to span the whole dataset, and in a
+dense population it rounds close neighbours together. Vectors that don't fit
+their cell's grid are kept exactly rather than clipped.
+
+This is for the low-dimensional embeddings single cell lives on: PCA, scVI or
+Harmony, a few dozen dimensions and millions of cells. That's where SQ8 hurts
+most, since each dimension spans the whole dataset with 256 levels. Recall@15
+on the Tahoe 32-PC embedding at 500k cells, `nlist=1024` wherever there are
+cells:
+
+| index | recall@15 |
+|---|---|
+| `IvfSq8Index`, `nprobe=32` | 0.904 |
+| `IvfZoomSq8Index`, `nprobe=32` | 0.977 |
+| `HnswSq8uIndex`, `ef_search` 64 to 1024 | 0.905 to 0.908 |
+| `HnswZoomSqIndex`, `ef_search` 64 to 1024 | 0.972 to 0.977 |
+
+It is not a free win on size. At 32 dimensions `IvfZoomSq8Index` stores 36
+bytes per vector against 48 for `IvfSq8Index`, but `HnswZoomSqIndex` stores 44
+against 40 for `HnswSq8uIndex` (graph and centroids excluded both times). The
+HNSW variant also builds slower, since it runs k-means and links on exact
+distances. `IvfZoomSq8Index` builds in about a second at 2.86M cells and its
+self-kNN graph runs on GEMMs.
+
+Two knobs. `step_trim` is the fraction of each cell's residuals allowed past
+the code range: larger gives a finer grid and more exactly stored vectors.
+`int_query=True` on `HnswZoomSqIndex` scores on the query rounded to 16-bit
+integers, which was faster at the same recall on Tahoe.
 
 ### PQ and OPQ
 
@@ -184,5 +221,5 @@ them.
 The RaBitQ graphs have [their own tables][2], at 50k samples and 256 to 768
 dimensions.
 
-[1]: https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_quantised.md
-[2]: https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_binary.md#rabitq-graphs-qg-and-hnsw-rabitq
+[1]: https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_quantised.md
+[2]: https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_binary.md#rabitq-graphs-qg-and-hnsw-rabitq

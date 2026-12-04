@@ -16,7 +16,7 @@ squared Euclidean and warn to a stdout you can't see, which is a much worse
 failure across FFI than a loud one. Nothing in this package sends the core a
 string it hasn't already validated.
 
-Twenty-two indices don't support Manhattan, the thirteen quantised ones included:
+Twenty-six indices don't support Manhattan, the fifteen quantised ones included:
 every codec there is built on inner products, which is what makes the integer
 arithmetic work. See the [table](choosing.md#the-table); asking for it raises
 rather than falling back.
@@ -37,7 +37,7 @@ got. A query array in the other precision is converted to match, quietly: query
 a float32 index with float64 and the queries are narrowed. It costs precision
 in the distances, not correctness in the ranking, but nothing warns you.
 
-The three GPU indices narrow at `fit` as well, since WGSL has no float64. That
+The GPU and MLX indices narrow at `fit` as well, since WGSL has no float64. That
 one is unavoidable rather than a convenience.
 
 ## Padding
@@ -100,7 +100,7 @@ JSON sidecar holding the estimator parameters, so `load` reconstructs the whole
 object and not just a bare handle. `load` is a classmethod on the specific index
 type and refuses a directory written by a different one.
 
-The three GPU indices raise `NotImplementedError` on all of it.
+The GPU and MLX indices raise `NotImplementedError` on all of it.
 
 ## Versions
 

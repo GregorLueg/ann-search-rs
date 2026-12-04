@@ -85,13 +85,15 @@ use faer_traits::ComplexField;
 
 #[cfg(all(feature = "binary", feature = "quantised"))]
 use crate::binary::rabitq::codec::HnswRaBitQIndex;
+#[cfg(all(feature = "binary", feature = "quantised"))]
+use crate::binary::saq::codec::HnswSaqIndex;
 #[cfg(feature = "binary")]
 use crate::binary::{
-    exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_tq::*, ivf_binary::*, ivf_rabitq::*,
-    ivf_tq::*, qg::*, rabitq::rotator::RotatorKind,
+    exhaustive_binary::*, exhaustive_rabitq::*, exhaustive_saq::*, exhaustive_tq::*, ivf_binary::*,
+    ivf_rabitq::*, ivf_saq::*, ivf_tq::*, qg::*, rabitq::rotator::RotatorKind,
 };
 #[cfg(feature = "gpu")]
-use crate::gpu::{exhaustive_gpu::*, ivf_gpu::*};
+use crate::gpu::{exhaustive_gpu::*, ivf_gpu::*, pipnn_gpu::PipnnIndexGpu};
 #[cfg(mlx_available)]
 use crate::mlx::ivf_mlx::*;
 #[cfg(mlx_available)]
@@ -99,12 +101,14 @@ use crate::mlx::nndescent_index_mlx::NNDescentIndexMlx;
 #[cfg(mlx_available)]
 use crate::mlx::nndescent_mlx::KnnGraphMlx;
 #[cfg(mlx_available)]
+use crate::mlx::pipnn_mlx::PipnnIndexMlx;
+#[cfg(mlx_available)]
 use crate::mlx::{cagra_mlx::*, exhaustive_mlx::*};
 #[cfg(feature = "quantised")]
 use crate::quantised::{
     exhaustive_bf16::*, exhaustive_opq::*, exhaustive_pq::*, exhaustive_sq8::*,
-    hnsw_quantised::index::*, ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, soar_opq::*,
-    soar_pq::*, uniform_quant::UniformQuantParams,
+    hnsw_quantised::index::*, ivf_bf16::*, ivf_opq::*, ivf_pq::*, ivf_sq8::*, ivf_zoom_sq8::*,
+    soar_opq::*, soar_pq::*, uniform_quant::UniformQuantParams, zoom_sq_codec::*,
 };
 
 ////////////
@@ -1419,7 +1423,10 @@ where
 ///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
 /// * `index` - Reference to the built NNDescent index
 /// * `k` - Number of neighbours to return
-/// * `ef_search` -
+/// * `epsilon` - Search bound relaxation: the walk stops once no candidate
+///   is within the current kth distance relaxed by `epsilon`. Higher
+///   values improve recall at the cost of latency. `None` for the
+///   default (`0.2`).
 /// * `return_dist` - Shall the distances between the different points be
 ///   returned
 /// * `verbosity` - See [`Verbosity`]
@@ -1436,7 +1443,7 @@ pub fn query_nndescent_index<T>(
     query_mat: impl AnnMatrix<T>,
     index: &NNDescent<T>,
     k: usize,
-    ef_search: Option<usize>,
+    epsilon: Option<T>,
     return_dist: bool,
     verbosity: Verbosity,
 ) -> KnnOptionResult<T>
@@ -1448,7 +1455,7 @@ where
     let (queries, nq, dim) = query_mat.into_row_major();
 
     query_parallel("NNDescent index", nq, return_dist, verbosity, |i| {
-        index.query(&queries[i * dim..(i + 1) * dim], k, ef_search)
+        index.query(&queries[i * dim..(i + 1) * dim], k, epsilon)
     })
 }
 
@@ -1460,7 +1467,10 @@ where
 ///
 /// * `index` - Reference to the built NNDescent index
 /// * `k` - Number of neighbours to return
-/// * `ef_search` -
+/// * `epsilon` - Search bound relaxation: the walk stops once no candidate
+///   is within the current kth distance relaxed by `epsilon`. Higher
+///   values improve recall at the cost of latency. `None` for the
+///   default (`0.2`).
 /// * `return_dist` - Shall the distances between the different points be
 ///   returned
 /// * `verbosity` - See [`Verbosity`]
@@ -1476,7 +1486,7 @@ where
 pub fn query_nndescent_self<T>(
     index: &NNDescent<T>,
     k: usize,
-    ef_search: Option<usize>,
+    epsilon: Option<T>,
     return_dist: bool,
     verbosity: Verbosity,
 ) -> KnnOptionResult<T>
@@ -1485,13 +1495,13 @@ where
     NNDescent<T>: ApplySortedUpdates<T>,
     NNDescent<T>: NNDescentQuery<T>,
 {
-    index.generate_knn(k, ef_search, return_dist, verbosity)
+    index.generate_knn(k, epsilon, return_dist, verbosity)
 }
 
 /// Extract the kNN graph NN-Descent already built.
 ///
 /// No search is performed: this reshapes the graph produced during
-/// construction. [`query_nndescent_self`] runs a beam search per point instead,
+/// construction. [`query_nndescent_self`] runs a graph search per point instead,
 /// which lifts recall at orders of magnitude more cost.
 ///
 /// ### Params
@@ -2742,6 +2752,129 @@ where
     Ok(index.generate_knn(k, nprobe, return_dist, verbosity))
 }
 
+/////////////////
+// IVF-ZoomSQ8 //
+/////////////////
+
+#[cfg(feature = "quantised")]
+/// Build an IVF index with cell-residual 8-bit codes (ZoomSQ8)
+///
+/// Every vector is stored as a signed 8-bit code of its residual to the cell
+/// centroid, on a grid with one step size per cell. Vectors that do not fit
+/// their cell's grid are kept exactly rather than clipped.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `nlist` - Optional number of cells. Defaults to `sqrt(n)`.
+/// * `k_means_params` - Optional k-means training parameters, see
+///   [KMeansTrainingParams].
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `seed` - Random seed for reproducibility
+/// * `step_trim` - Fraction of each cell's pooled `|residual|` values allowed
+///   past the code range, `None` for the default 1e-4. Larger values give a
+///   finer grid and more exactly stored escapes.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The `IvfZoomSq8Index`, or an error on an unsupported metric, invalid
+/// `step_trim` or a k-means failure.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ivf_zoom_sq8_index<T>(
+    mat: impl AnnMatrix<T>,
+    nlist: Option<usize>,
+    k_means_params: Option<KMeansTrainingParams>,
+    dist_metric: &str,
+    seed: usize,
+    step_trim: Option<f64>,
+    verbosity: Verbosity,
+) -> Result<IvfZoomSq8Index<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+
+    IvfZoomSq8Index::build(
+        mat,
+        nlist,
+        metric,
+        k_means_params,
+        seed,
+        step_trim,
+        verbosity,
+    )
+}
+
+#[cfg(feature = "quantised")]
+/// Query a given IVF-ZoomSQ8 index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built IVF-ZoomSQ8 index
+/// * `k` - Number of neighbours to return
+/// * `nprobe` - Number of cells to search (defaults to sqrt(nlist), capped at
+///   nlist)
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_ivf_zoom_sq8_index<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &IvfZoomSq8Index<T>,
+    k: usize,
+    nprobe: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat,
+{
+    let (queries, _, dim) = query_mat.into_row_major();
+    index.query_batch(&queries, dim, k, nprobe, return_dist, verbosity)
+}
+
+#[cfg(feature = "quantised")]
+/// Self query a given IVF-ZoomSQ8 index
+///
+/// Generates the full kNN graph over the stored vectors.
+///
+/// ### Params
+///
+/// * `index` - Reference to the built IVF-ZoomSQ8 index
+/// * `k` - Number of neighbours to return
+/// * `nprobe` - Number of cells to search (defaults to sqrt(nlist), capped at
+///   nlist)
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_ivf_zoom_sq8_self<T>(
+    index: &IvfZoomSq8Index<T>,
+    k: usize,
+    nprobe: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat,
+{
+    Ok(index.generate_knn(k, nprobe, return_dist, verbosity))
+}
+
 ////////////////
 // HNSW-SQ8U //
 ////////////////
@@ -2865,6 +2998,136 @@ where
 /// A tuple of `(knn_indices, optional distances)`
 pub fn query_hnsw_sq8u_self<T>(
     index: &HnswSq8uIndex<T>,
+    k: usize,
+    ef_search: usize,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    index.generate_knn(k, ef_search, return_dist, verbosity)
+}
+
+//////////////////
+// HNSW-ZoomSQ8 //
+//////////////////
+
+#[cfg(feature = "quantised")]
+/// Build an HNSW index over cell-residual 8-bit codes (ZoomSQ8)
+///
+/// The graph is linked on exact distances, then the float vectors are
+/// dropped. Every vertex is stored as a signed 8-bit code of its residual to
+/// its k-means cell centroid, on one step size per cell; vertices that do not
+/// fit their cell's grid are kept exactly.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. See [`AnnMatrix`].
+/// * `m` - Base connectivity parameter. Layer 0 gets `2 * m` slots
+/// * `ef_construction` - Beam width during construction
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `nlist` - Number of cells for the codes, `None` for `sqrt(n)`
+/// * `step_trim` - Fraction of each cell's pooled `|residual|` values allowed
+///   past the code range, `None` for the default 1e-4
+/// * `int_query` - Score on the query rounded to `i16` instead of the float
+///   query
+/// * `seed` - Random seed for reproducibility
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The `HnswZoomSqIndex`, or an error on an unsupported metric, invalid
+/// `step_trim` or a k-means failure.
+#[allow(clippy::too_many_arguments)]
+pub fn build_hnsw_zoom_sq_index<T>(
+    mat: impl AnnMatrix<T>,
+    m: usize,
+    ef_construction: usize,
+    dist_metric: &str,
+    nlist: Option<usize>,
+    step_trim: Option<f64>,
+    int_query: bool,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<HnswZoomSqIndex<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+
+    HnswZoomSqIndex::build_zoom_sq(
+        mat,
+        m,
+        ef_construction,
+        metric,
+        nlist,
+        step_trim,
+        int_query,
+        None,
+        seed,
+        verbosity,
+    )
+}
+
+#[cfg(feature = "quantised")]
+/// Query a given HNSW-ZoomSQ8 index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built HNSW-ZoomSQ8 index
+/// * `k` - Number of neighbours to return
+/// * `ef_search` - Size of candidate list during search
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_hnsw_zoom_sq_index<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &HnswZoomSqIndex<T>,
+    k: usize,
+    ef_search: usize,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let (queries, nq, dim) = query_mat.into_row_major();
+
+    query_parallel("HNSW-ZoomSQ8 index", nq, return_dist, verbosity, |i| {
+        index.query(&queries[i * dim..(i + 1) * dim], k, ef_search)
+    })
+}
+
+#[cfg(feature = "quantised")]
+/// Self query the HNSW-ZoomSQ8 index
+///
+/// Generates the full kNN graph. Each stored vertex is reconstructed and
+/// walked as a query.
+///
+/// ### Params
+///
+/// * `index` - Reference to the built HNSW-ZoomSQ8 index
+/// * `k` - Number of neighbours to return
+/// * `ef_search` - Size of candidate list during search
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_hnsw_zoom_sq_self<T>(
+    index: &HnswZoomSqIndex<T>,
     k: usize,
     ef_search: usize,
     return_dist: bool,
@@ -3960,6 +4223,104 @@ pub fn query_nndescent_index_mlx_self(
     Ok((indices, return_dist.then_some(distances)))
 }
 
+///////////////
+// PiPNN MLX //
+///////////////
+
+#[cfg(mlx_available)]
+/// Build a PiPNN index on the CPU and search it on MLX (experimental, Apple
+/// Silicon, f32 only)
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. See [`AnnMatrix`].
+/// * `params` - PiPNN build parameters; `None` for the defaults
+/// * `dist_metric` - "euclidean" or "cosine". "manhattan" is not supported.
+/// * `seed` - Random seed
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The initialised [`PipnnIndexMlx`]
+pub fn build_pipnn_index_mlx(
+    mat: impl AnnMatrix<f32>,
+    params: Option<PipnnParams>,
+    dist_metric: &str,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<PipnnIndexMlx, AnnSearchErrors> {
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    let index = PipnnIndexMlx::build(
+        mat.into_row_major(),
+        metric,
+        &params.unwrap_or_default(),
+        seed,
+        verbosity,
+    )?;
+    crate::mlx::clear_cache()?;
+    Ok(index)
+}
+
+#[cfg(mlx_available)]
+/// Query a PiPNN MLX index.
+///
+/// ### Params
+///
+/// * `query_mat` - Queries as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built index
+/// * `k` - Number of neighbours
+/// * `query_params` - Optional beam search parameters
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_pipnn_index_mlx(
+    query_mat: impl AnnMatrix<f32>,
+    index: &PipnnIndexMlx,
+    k: usize,
+    query_params: Option<CagraMlxSearchParams>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<f32> {
+    let (queries_flat, n_queries, _) = query_mat.into_row_major();
+    let progress = QueryProgress::new("PiPNN-MLX index", n_queries, false, verbosity);
+    let (indices, distances) = index.query_batch(&queries_flat, n_queries, k, query_params)?;
+    progress.finish();
+    Ok((indices, return_dist.then_some(distances)))
+}
+
+#[cfg(mlx_available)]
+/// Self-query a PiPNN MLX index (full kNN graph via beam search).
+///
+/// ### Params
+///
+/// * `index` - Reference to the built index
+/// * `k` - Number of neighbours, self included
+/// * `query_params` - Optional beam search parameters
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_pipnn_index_mlx_self(
+    index: &PipnnIndexMlx,
+    k: usize,
+    query_params: Option<CagraMlxSearchParams>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<f32> {
+    let progress = QueryProgress::new("PiPNN-MLX index", index.n, true, verbosity);
+    let (indices, distances) = index.self_query(k, query_params, 42)?;
+    progress.finish();
+    Ok((indices, return_dist.then_some(distances)))
+}
+
 //////////////
 // IVF GPU //
 //////////////
@@ -4148,7 +4509,7 @@ where
 /// * `index` - Reference to built index
 /// * `k` - Number of neighbours
 /// * `query_params` - Optional GPU beam search parameters. Pass
-///   `CagraGpuSearchParams::new(Some(ef), None, None, None)` to widen the beam.
+///   `CagraGpuSearchParams::new(Some(ef), None, None, None, None)` to widen the beam.
 /// * `return_dist` - Return distances
 /// * `verbosity` - See [`Verbosity`]
 ///
@@ -4178,6 +4539,109 @@ where
     } else {
         Ok((indices, None))
     }
+}
+
+#[cfg(feature = "gpu")]
+/// Build a PiPNN index on the CPU and search it on the GPU
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. See [`AnnMatrix`].
+/// * `params` - PiPNN build parameters; `None` for the defaults
+/// * `dist_metric` - "euclidean" or "cosine". "manhattan" is not supported.
+/// * `seed` - Random seed
+/// * `verbosity` - See [`Verbosity`]
+/// * `device` - The GPU device to use
+///
+/// ### Returns
+///
+/// The initialised [`PipnnIndexGpu`]
+pub fn build_pipnn_index_gpu<T>(
+    mat: impl AnnMatrix<T>,
+    params: Option<PipnnParams>,
+    dist_metric: &str,
+    seed: usize,
+    verbosity: Verbosity,
+    device: Device,
+) -> Result<PipnnIndexGpu<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + CubeclFloat + ThreadLocalSearchState,
+{
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    PipnnIndexGpu::build(
+        mat.into_row_major(),
+        metric,
+        &params.unwrap_or_default(),
+        seed,
+        device,
+        verbosity,
+    )
+}
+
+#[cfg(feature = "gpu")]
+/// Query a PiPNN GPU index.
+///
+/// ### Params
+///
+/// * `query_mat` - Queries as samples x features. See [`AnnMatrix`].
+/// * `index` - Reference to the built index
+/// * `k` - Number of neighbours
+/// * `query_params` - Optional GPU beam search parameters
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_pipnn_index_gpu<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &PipnnIndexGpu<T>,
+    k: usize,
+    query_params: Option<CagraGpuSearchParams>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + CubeclFloat + ThreadLocalSearchState,
+{
+    let (queries_flat, n_queries, _) = query_mat.into_row_major();
+    let progress = QueryProgress::new("PiPNN-GPU index", n_queries, false, verbosity);
+    let (indices, distances) = index.query_batch(&queries_flat, n_queries, k, query_params, 42)?;
+    progress.finish();
+    Ok((indices, return_dist.then_some(distances)))
+}
+
+#[cfg(feature = "gpu")]
+/// Self-query a PiPNN GPU index (full kNN graph via beam search).
+///
+/// ### Params
+///
+/// * `index` - Reference to the built index
+/// * `k` - Number of neighbours, self included
+/// * `query_params` - Optional GPU beam search parameters
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_pipnn_index_gpu_self<T>(
+    index: &PipnnIndexGpu<T>,
+    k: usize,
+    query_params: Option<CagraGpuSearchParams>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + CubeclFloat + ThreadLocalSearchState,
+{
+    let progress = QueryProgress::new("PiPNN-GPU index", index.n, true, verbosity);
+    let (indices, distances) = index.self_query(k, query_params, 42)?;
+    progress.finish();
+    Ok((indices, return_dist.then_some(distances)))
 }
 
 #[cfg(feature = "gpu")]
@@ -5298,6 +5762,286 @@ where
     index.generate_knn(k, nprobe, rerank_factor, return_dist, verbosity)
 }
 
+/////////////
+// IVF-SAQ //
+/////////////
+
+#[cfg(feature = "binary")]
+/// Build an IVF-SAQ index
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `nlist` - Number of IVF cells (None for sqrt(n))
+/// * `k_means_params` - Optional k-means training parameters, see
+///   [KMeansTrainingParams]
+/// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
+///   defaults.
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `seed` - Random seed
+/// * `save_store` - Whether to save a vector store for reranking
+/// * `save_path` - Path to save vector store files (required if save_store is
+///   true)
+/// * `store_encoding` - Precision the store keeps the rows at. Ignored
+///   without `save_store`.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The initialised `IvfIndexSaq`
+#[allow(clippy::too_many_arguments)]
+pub fn build_ivf_index_saq<T>(
+    mat: impl AnnMatrix<T>,
+    nlist: Option<usize>,
+    k_means_params: Option<KMeansTrainingParams>,
+    saq_params: Option<SaqParams>,
+    dist_metric: &str,
+    seed: usize,
+    save_store: bool,
+    save_path: Option<impl AsRef<Path>>,
+    store_encoding: StoreEncoding,
+    verbosity: Verbosity,
+) -> Result<IvfIndexSaq<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + Pod,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    let params = saq_params.unwrap_or_default();
+
+    if save_store {
+        let path = save_path.expect("save_path required when save_store is true");
+        IvfIndexSaq::build_with_vector_store(
+            mat,
+            metric,
+            nlist,
+            k_means_params,
+            params,
+            seed,
+            verbosity,
+            path,
+            store_encoding,
+        )
+    } else {
+        IvfIndexSaq::build(mat, metric, nlist, k_means_params, params, seed, verbosity)
+    }
+}
+
+#[cfg(feature = "binary")]
+/// Helper function to query a given IVF-SAQ index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
+///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `index` - The IVF-SAQ index
+/// * `k` - Number of neighbours to return
+/// * `nprobe` - Number of IVF cells to probe (None for sqrt(nlist))
+/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
+///   distances (requires a vector store; 10 is a sensible start). `None`
+///   returns the SAQ estimates.
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+#[allow(clippy::too_many_arguments)]
+pub fn query_ivf_index_saq<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &IvfIndexSaq<T>,
+    k: usize,
+    nprobe: Option<usize>,
+    rerank_factor: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + Pod,
+{
+    let (queries, _, dim) = query_mat.into_row_major();
+    index.query_batch(
+        &queries,
+        dim,
+        k,
+        nprobe,
+        rerank_factor,
+        return_dist,
+        verbosity,
+    )
+}
+
+#[cfg(feature = "binary")]
+/// Query an IVF-SAQ index against itself
+///
+/// Generates a full kNN graph based on the internal data. Requires the vector
+/// store (use save_store=true when building).
+///
+/// ### Params
+///
+/// * `index` - Reference to built index
+/// * `k` - Number of neighbours
+/// * `nprobe` - Number of IVF cells to probe (None for sqrt(nlist))
+/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
+///   distances, `None` returns the SAQ estimates
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_ivf_index_saq_self<T>(
+    index: &IvfIndexSaq<T>,
+    k: usize,
+    nprobe: Option<usize>,
+    rerank_factor: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + Pod,
+{
+    index.generate_knn(k, nprobe, rerank_factor, return_dist, verbosity)
+}
+
+////////////////////
+// Exhaustive SAQ //
+////////////////////
+
+#[cfg(feature = "binary")]
+/// Build an exhaustive SAQ index
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
+///   defaults.
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `seed` - Random seed
+/// * `save_store` - Whether to save a vector store for reranking
+/// * `save_path` - Path to save vector store files (required if save_store is
+///   true)
+/// * `store_encoding` - Precision the store keeps the rows at. Ignored
+///   without `save_store`.
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The initialised `ExhaustiveIndexSaq`
+#[allow(clippy::too_many_arguments)]
+pub fn build_exhaustive_index_saq<T>(
+    mat: impl AnnMatrix<T>,
+    saq_params: Option<SaqParams>,
+    dist_metric: &str,
+    seed: usize,
+    save_store: bool,
+    save_path: Option<impl AsRef<Path>>,
+    store_encoding: StoreEncoding,
+    verbosity: Verbosity,
+) -> Result<ExhaustiveIndexSaq<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + Pod,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+    let params = saq_params.unwrap_or_default();
+
+    if save_store {
+        let path = save_path.expect("save_path required when save_store is true");
+        ExhaustiveIndexSaq::build_with_vector_store(
+            mat,
+            metric,
+            params,
+            seed,
+            verbosity,
+            path,
+            store_encoding,
+        )
+    } else {
+        ExhaustiveIndexSaq::build(mat, metric, params, seed, verbosity)
+    }
+}
+
+#[cfg(feature = "binary")]
+/// Helper function to query a given exhaustive SAQ index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
+///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `index` - The exhaustive SAQ index
+/// * `k` - Number of neighbours to return
+/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
+///   distances (requires a vector store; 10 is a sensible start). `None`
+///   returns the SAQ estimates.
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_exhaustive_index_saq<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &ExhaustiveIndexSaq<T>,
+    k: usize,
+    rerank_factor: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + Pod,
+{
+    let (queries, _, dim) = query_mat.into_row_major();
+    index.query_batch(&queries, dim, k, rerank_factor, return_dist, verbosity)
+}
+
+#[cfg(feature = "binary")]
+/// Query an exhaustive SAQ index against itself
+///
+/// Generates a full kNN graph based on the internal data. Requires the vector
+/// store (use save_store=true when building).
+///
+/// ### Params
+///
+/// * `index` - Reference to built index
+/// * `k` - Number of neighbours
+/// * `rerank_factor` - `Some(f)` reranks the `f * k` best estimates on exact
+///   distances, `None` returns the SAQ estimates
+/// * `return_dist` - Return distances
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// Tuple of (indices, optional distances)
+pub fn query_exhaustive_index_saq_self<T>(
+    index: &ExhaustiveIndexSaq<T>,
+    k: usize,
+    rerank_factor: Option<usize>,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + Pod,
+{
+    index.generate_knn(k, rerank_factor, return_dist, verbosity)
+}
+
 ///////////////////////////
 // Exhaustive TurboQuant //
 ///////////////////////////
@@ -5915,6 +6659,145 @@ where
 /// A tuple of `(knn_indices, optional distances)`
 pub fn query_hnsw_rabitq_self<T>(
     index: &HnswRaBitQIndex<T>,
+    k: usize,
+    ef_search: usize,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    index.generate_knn(k, ef_search, return_dist, verbosity)
+}
+
+//////////////
+// HNSW-SAQ //
+//////////////
+
+#[cfg(all(feature = "binary", feature = "quantised"))]
+/// Build an HNSW index over SAQ codes
+///
+/// The graph is linked on exact distances and the float vectors are dropped
+/// afterwards, so the index is its codes plus its topology. Queries answer
+/// from the codes alone.
+///
+/// ### Params
+///
+/// * `mat` - Input data as samples x features. Accepts a faer matrix, an
+///   ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_samples, n_features)` tuple. See [`AnnMatrix`].
+/// * `m` - Base connectivity parameter. Layer 0 gets `2 * m` slots
+/// * `ef_construction` - Beam width during construction
+/// * `dist_metric` - Distance metric: "euclidean" or "cosine". "manhattan" is
+///   not supported.
+/// * `saq_params` - Quantiser parameters, see [`SaqParams`]. `None` uses the
+///   defaults. `var_bound_m` is unused here.
+/// * `nlist` - Centroid count the codes are taken against. `None` picks
+///   `sqrt(n)`
+/// * `k_means_params` - Optional k-means settings, see
+///   [`KMeansTrainingParams`]
+/// * `seed` - Random seed for reproducibility
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// The [`HnswSaqIndex`], or an error on an unsupported metric or invalid
+/// parameters.
+///
+/// ### Note
+///
+/// The float vectors are not retained. Returned distances are estimates from
+/// the codes.
+#[allow(clippy::too_many_arguments)]
+pub fn build_hnsw_saq_index<T>(
+    mat: impl AnnMatrix<T>,
+    m: usize,
+    ef_construction: usize,
+    dist_metric: &str,
+    saq_params: Option<SaqParams>,
+    nlist: Option<usize>,
+    k_means_params: Option<KMeansTrainingParams>,
+    seed: usize,
+    verbosity: Verbosity,
+) -> Result<HnswSaqIndex<T>, AnnSearchErrors>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let mat = mat.into_row_major();
+    check_n_samples(mat.1, MAX_SAMPLES_U32)?;
+    let metric = parse_ann_dist(dist_metric).unwrap_or_else(|| {
+        println!("[WARNING] Weird string used for distance metric. Using default squared Euclidean distance");
+        Dist::default()
+    });
+
+    HnswSaqIndex::build_saq(
+        mat,
+        m,
+        ef_construction,
+        metric,
+        saq_params.unwrap_or_default(),
+        nlist,
+        k_means_params,
+        seed,
+        verbosity,
+    )
+}
+
+#[cfg(all(feature = "binary", feature = "quantised"))]
+/// Helper function to query a given HNSW-SAQ index
+///
+/// ### Params
+///
+/// * `query_mat` - Query data as samples x features. Accepts a faer matrix,
+///   an ndarray 2-D array (with the `ndarray` feature) or a row-major
+///   `(&[T], n_queries, n_features)` tuple. See [`AnnMatrix`].
+/// * `index` - Reference to the built HNSW-SAQ index
+/// * `k` - Number of neighbours to return
+/// * `ef_search` - Size of candidate list during search (higher = better
+///   recall, slower)
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_hnsw_saq_index<T>(
+    query_mat: impl AnnMatrix<T>,
+    index: &HnswSaqIndex<T>,
+    k: usize,
+    ef_search: usize,
+    return_dist: bool,
+    verbosity: Verbosity,
+) -> KnnOptionResult<T>
+where
+    T: AnnSearchFloat + ThreadLocalSearchState,
+{
+    let (queries, nq, dim) = query_mat.into_row_major();
+
+    query_parallel("HNSW-SAQ index", nq, return_dist, verbosity, |i| {
+        index.query(&queries[i * dim..(i + 1) * dim], k, ef_search)
+    })
+}
+
+#[cfg(all(feature = "binary", feature = "quantised"))]
+/// Helper function to self query the HNSW-SAQ index
+///
+/// Generates a full kNN graph based on the internal data. Stored vectors
+/// query through their own codes, so no re-encoding happens.
+///
+/// ### Params
+///
+/// * `index` - Reference to the built HNSW-SAQ index
+/// * `k` - Number of neighbours to return
+/// * `ef_search` - Size of candidate list during search
+/// * `return_dist` - Shall the distances be returned
+/// * `verbosity` - See [`Verbosity`]
+///
+/// ### Returns
+///
+/// A tuple of `(knn_indices, optional distances)`
+pub fn query_hnsw_saq_self<T>(
+    index: &HnswSaqIndex<T>,
     k: usize,
     ef_search: usize,
     return_dist: bool,

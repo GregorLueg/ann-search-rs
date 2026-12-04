@@ -15,6 +15,7 @@ use thousands::*;
 use crate::prelude::*;
 use crate::utils::graph_utils::*;
 use crate::utils::hnsw_graph::flat_graph::*;
+use crate::utils::prefetch_read;
 
 ////////////
 // Consts //
@@ -113,6 +114,36 @@ where
     T: AnnSearchFloat,
     F: Fn(usize, usize) -> T + Sync,
 {
+    build_hierarchical_graph_prefetch(n, params, dist, |_| {})
+}
+
+/// [`build_hierarchical_graph`] with a cache hint for the construction walk.
+///
+/// The walk gathers every unvisited neighbour of the node it expands, calls
+/// `prefetch` on each, then scores them, so their row loads overlap instead of
+/// running one after another. The graph comes out the same either way.
+///
+/// ### Params
+///
+/// * `n` - Number of nodes
+/// * `params` - Construction settings
+/// * `dist` - Symmetric distance between two node ids, smaller is nearer
+/// * `prefetch` - Starts loading whatever `dist` reads for one node id
+///
+/// ### Returns
+///
+/// The dense base layer and the hierarchy above it
+pub fn build_hierarchical_graph_prefetch<T, F, P>(
+    n: usize,
+    params: &GraphBuildParams,
+    dist: F,
+    prefetch: P,
+) -> (FlatGraph, HnswHierarchy)
+where
+    T: AnnSearchFloat,
+    F: Fn(usize, usize) -> T + Sync,
+    P: Fn(usize) + Sync,
+{
     let m = params.m.max(1);
     let ml = 1.0 / (m as f64).ln();
     let mut rng = SmallRng::seed_from_u64(params.seed as u64);
@@ -173,12 +204,12 @@ where
         if parallel {
             bucket.par_iter().for_each_init(
                 || SearchState::new(SEARCH_STATE_CAPACITY),
-                |state, &node| ctx.insert_node(node, &graph, state, &dist),
+                |state, &node| ctx.insert_node(node, &graph, state, &dist, &prefetch),
             );
         } else {
             let mut state = SearchState::new(SEARCH_STATE_CAPACITY);
             for &node in bucket.iter() {
-                ctx.insert_node(node, &graph, &mut state, &dist);
+                ctx.insert_node(node, &graph, &mut state, &dist, &prefetch);
             }
         }
 
@@ -245,15 +276,18 @@ impl InsertContext<'_> {
     /// * `graph` - Construction graph to write into
     /// * `state` - Reusable search state
     /// * `dist` - Symmetric distance closure
-    fn insert_node<T, F>(
+    /// * `prefetch` - Cache hint for one node's row
+    fn insert_node<T, F, P>(
         &self,
         node: usize,
         graph: &ConstructionGraph<T>,
         state: &mut SearchState<T>,
         dist: &F,
+        prefetch: &P,
     ) where
         T: AnnSearchFloat,
         F: Fn(usize, usize) -> T + Sync,
+        P: Fn(usize) + Sync,
     {
         let node_level = self.levels[node];
         let mut current = self.entry_point;
@@ -281,7 +315,7 @@ impl InsertContext<'_> {
 
         for layer in (0..=node_level).rev() {
             state.reset(self.n);
-            self.search_layer(node, layer, current, graph, state, dist);
+            self.search_layer(node, layer, current, graph, state, dist, prefetch);
 
             state.results.sort();
             state.scratch_working.clear();
@@ -320,7 +354,9 @@ impl InsertContext<'_> {
     /// * `graph` - Construction graph
     /// * `state` - Reusable search state
     /// * `dist` - Symmetric distance closure
-    fn search_layer<T, F>(
+    /// * `prefetch` - Cache hint for one node's row
+    #[allow(clippy::too_many_arguments)]
+    fn search_layer<T, F, P>(
         &self,
         query_node: usize,
         layer: u8,
@@ -328,9 +364,11 @@ impl InsertContext<'_> {
         graph: &ConstructionGraph<T>,
         state: &mut SearchState<T>,
         dist: &F,
+        prefetch: &P,
     ) where
         T: AnnSearchFloat,
         F: Fn(usize, usize) -> T + Sync,
+        P: Fn(usize) + Sync,
     {
         state.results.reset(self.ef_construction);
         state.candidates.clear();
@@ -345,6 +383,7 @@ impl InsertContext<'_> {
         // `threshold()` is infinity until the heap fills, so the "not yet
         // full" case needs no separate arm: nothing is farther than infinity.
         let mut furthest = state.results.threshold();
+        let mut pending: Vec<usize> = Vec::with_capacity(self.max_neighbours(layer));
 
         while let Some(Reverse((current_dist, current_id))) = state.candidates.pop() {
             if current_dist.0 > furthest {
@@ -354,8 +393,14 @@ impl InsertContext<'_> {
             // SAFETY: benign race. Stale or torn reads are acceptable during
             // construction search, same rationale as `cpu::hnsw` and Vamana:
             // every slot is always either a valid id or a sentinel.
+            if let Some(Reverse((_, next))) = state.candidates.peek() {
+                let next_row = unsafe { graph.get_neighbours_slice(*next, layer) };
+                prefetch_read(next_row.as_ptr());
+            }
             let neighbours = unsafe { graph.get_neighbours_slice(current_id, layer) };
 
+            // Gather, prefetch, then score: same nodes in the same order.
+            pending.clear();
             for &neighbour in neighbours {
                 if neighbour == u32::MAX {
                     continue;
@@ -365,7 +410,11 @@ impl InsertContext<'_> {
                     continue;
                 }
                 state.mark_visited(neighbour_id);
+                prefetch(neighbour_id);
+                pending.push(neighbour_id);
+            }
 
+            for &neighbour_id in &pending {
                 let d = dist(query_node, neighbour_id);
                 if d < furthest {
                     state

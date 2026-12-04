@@ -75,6 +75,16 @@ where
     /// A value monotone in the true distance
     fn score(&self, query: &Self::Query, id: usize) -> T;
 
+    /// Hint the cache to start loading everything [`Self::score`] reads for
+    /// `id`. The walk calls it on a whole neighbour list before scoring any of
+    /// it, so the loads overlap. A no-op by default.
+    ///
+    /// ### Params
+    ///
+    /// * `id` - Index of the stored vector
+    #[inline(always)]
+    fn prefetch(&self, _id: usize) {}
+
     /// Cheap first-tier score and a lower bound on [`Self::score`].
     ///
     /// The walk steers its beam and the upper-layer descent by the first
@@ -104,6 +114,24 @@ where
     /// `false` unless the codec has a distinct coarse tier
     fn two_tier(&self) -> bool {
         false
+    }
+
+    /// Prepare a stored vector as a query for the self-kNN walk.
+    ///
+    /// A codec whose asymmetric [`Self::score`] is cheaper than its
+    /// [`Self::score_sym`] returns the stored vector's query state here, and
+    /// the self-query walks on `score` instead. `None`, the default, keeps the
+    /// walk on `score_sym`.
+    ///
+    /// ### Params
+    ///
+    /// * `id` - Index of the stored vector
+    ///
+    /// ### Returns
+    ///
+    /// The query state, or `None` to use the symmetric score
+    fn encode_stored(&self, _id: usize) -> Option<Self::Query> {
+        None
     }
 
     /// Score between two stored vectors. Smaller is nearer.

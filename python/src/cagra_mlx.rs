@@ -16,36 +16,48 @@ use pyo3::prelude::*;
 use crate::dispatch::QueryOut;
 use crate::mlx_handle::{detach, f32_array, mlx_handle};
 
-/// Assemble [`CagraMlxSearchParams`] from the four beam knobs.
+/// Assemble [`CagraMlxSearchParams`] from the beam knobs.
 ///
 /// ### Params
 ///
+/// * `k` - Neighbours asked for, used to size the beam when only
+///   `half_vectors` is set.
 /// * `beam_width` - Width of the search beam. The main recall knob.
 /// * `max_beam_iters` - Iteration cap.
 /// * `n_entry_points` - Entry points into the graph.
-/// * `expand_per_iter` - Beam entries expanded per iteration.
+/// * `expand_per_iter` - Neighbours explored per iteration.
+/// * `half_vectors` - Walk on an fp16 copy of the vectors, or `None` to let
+///   the library decide from the device memory budget.
 ///
 /// ### Returns
 ///
 /// `None` when no knob was touched, so the library sizes the beam from `k`.
-fn cagra_params(
+/// `half_vectors` alone keeps that sizing rather than switching the other
+/// four to their flat constants.
+pub(crate) fn cagra_params(
+    k: usize,
     beam_width: Option<usize>,
     max_beam_iters: Option<usize>,
     n_entry_points: Option<usize>,
     expand_per_iter: Option<usize>,
+    half_vectors: Option<bool>,
 ) -> Option<CagraMlxSearchParams> {
     if beam_width.is_none()
         && max_beam_iters.is_none()
         && n_entry_points.is_none()
         && expand_per_iter.is_none()
     {
-        return None;
+        return half_vectors.map(|h| CagraMlxSearchParams {
+            half_vectors: Some(h),
+            ..CagraMlxSearchParams::from_k(k)
+        });
     }
     Some(CagraMlxSearchParams::new(
         beam_width,
         max_beam_iters,
         n_entry_points,
         expand_per_iter,
+        half_vectors,
     ))
 }
 
@@ -121,6 +133,8 @@ mlx_handle!(PyCagraMlx, NNDescentIndexMlx, "CagraMlx", {
     /// * `max_beam_iters` - Iteration cap, or `None`.
     /// * `n_entry_points` - Graph entry points, or `None`.
     /// * `expand_per_iter` - Beam entries expanded per iteration, or `None`.
+    /// * `half_vectors` - fp16 walk with f32 rescoring, or `None` to decide
+    ///   from the device memory budget.
     /// * `return_distance` - Skips the copy into numpy, not the computation.
     /// * `verbose` - `0` quiet, `1` normal, `2` detailed. Prints to the process
     ///   stdout, not `sys.stdout`.
@@ -130,7 +144,7 @@ mlx_handle!(PyCagraMlx, NNDescentIndexMlx, "CagraMlx", {
     /// `(indices, distances)`, dense and padded. See [`QueryOut`].
     #[pyo3(signature = (
         q, k, *, beam_width = None, max_beam_iters = None, n_entry_points = None,
-        expand_per_iter = None, return_distance = true, verbose = 0
+        expand_per_iter = None, half_vectors = None, return_distance = true, verbose = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
@@ -142,12 +156,20 @@ mlx_handle!(PyCagraMlx, NNDescentIndexMlx, "CagraMlx", {
         max_beam_iters: Option<usize>,
         n_entry_points: Option<usize>,
         expand_per_iter: Option<usize>,
+        half_vectors: Option<bool>,
         return_distance: bool,
         verbose: usize,
     ) -> PyResult<QueryOut<'py>> {
         let a = f32_array(q)?;
         let (data, n, dim) = crate::convert::flat(&a)?;
-        let params = cagra_params(beam_width, max_beam_iters, n_entry_points, expand_per_iter);
+        let params = cagra_params(
+            k,
+            beam_width,
+            max_beam_iters,
+            n_entry_points,
+            expand_per_iter,
+            half_vectors,
+        );
         let idx = &self.inner;
         let (ids, dists) = detach(py, || {
             query_nndescent_index_mlx(
@@ -172,6 +194,8 @@ mlx_handle!(PyCagraMlx, NNDescentIndexMlx, "CagraMlx", {
     /// * `max_beam_iters` - Iteration cap, or `None`.
     /// * `n_entry_points` - Graph entry points, or `None`.
     /// * `expand_per_iter` - Beam entries expanded per iteration, or `None`.
+    /// * `half_vectors` - fp16 walk with f32 rescoring, or `None` to decide
+    ///   from the device memory budget.
     /// * `return_distance` - Skips the copy into numpy, not the computation.
     /// * `verbose` - `0` quiet, `1` normal, `2` detailed. Prints to the process
     ///   stdout, not `sys.stdout`.
@@ -181,7 +205,7 @@ mlx_handle!(PyCagraMlx, NNDescentIndexMlx, "CagraMlx", {
     /// `(indices, distances)` for every indexed point. See [`QueryOut`].
     #[pyo3(signature = (
         k, *, beam_width = None, max_beam_iters = None, n_entry_points = None,
-        expand_per_iter = None, return_distance = true, verbose = 0
+        expand_per_iter = None, half_vectors = None, return_distance = true, verbose = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn query_self<'py>(
@@ -192,10 +216,18 @@ mlx_handle!(PyCagraMlx, NNDescentIndexMlx, "CagraMlx", {
         max_beam_iters: Option<usize>,
         n_entry_points: Option<usize>,
         expand_per_iter: Option<usize>,
+        half_vectors: Option<bool>,
         return_distance: bool,
         verbose: usize,
     ) -> PyResult<QueryOut<'py>> {
-        let params = cagra_params(beam_width, max_beam_iters, n_entry_points, expand_per_iter);
+        let params = cagra_params(
+            k,
+            beam_width,
+            max_beam_iters,
+            n_entry_points,
+            expand_per_iter,
+            half_vectors,
+        );
         let idx = &self.inner;
         let (ids, dists) = detach(py, || {
             query_nndescent_index_mlx_self(

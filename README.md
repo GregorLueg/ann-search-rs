@@ -1,4 +1,4 @@
-[![CI](https://github.com/GregorLueg/ann-search-rs/actions/workflows/test.yml/badge.svg)](https://github.com/GregorLueg/ann-search-rs/actions/workflows/test.yml)
+[![CI](https://github.com/bixverse/ann-search-rs/actions/workflows/test.yml/badge.svg)](https://github.com/bixverse/ann-search-rs/actions/workflows/test.yml)
 [![Crates.io](https://img.shields.io/crates/v/ann-search-rs.svg)](https://crates.io/crates/ann-search-rs)
 [![docs.rs](https://img.shields.io/docsrs/ann-search-rs)](https://docs.rs/ann-search-rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -16,7 +16,7 @@ where kNN graphs are everywhere, and grew into far more indices than originally
 planned. The algorithms are other people's great ideas; this is a Rust
 implementation of them. There is a Python wrapper on
 [PyPI](https://pypi.org/project/ann-search/) (`ann-search`), and changes live in
-the [CHANGELOG](https://github.com/GregorLueg/ann-search-rs/blob/main/CHANGELOG.md).
+the [CHANGELOG](https://github.com/bixverse/ann-search-rs/blob/main/CHANGELOG.md).
 
 ## What's in it
 
@@ -26,8 +26,8 @@ the [CHANGELOG](https://github.com/GregorLueg/ann-search-rs/blob/main/CHANGELOG.
 | Trees and hashing | Annoy, BallTree, Kd forest, LSH | default |
 | Graphs | HNSW, NN-Descent, Vamana, NSG, RNN-Descent, PiPNN | default |
 | Clustered | IVF, SOAR | default |
-| Quantised | BF16, SQ8 (exhaustive, IVF, HNSW), PQ, OPQ, SOAR-PQ, SOAR-OPQ | `quantised` |
-| Binary | Bitwise (SimHash, PCA hashing, sign), RaBitQ (exhaustive, IVF, HNSW), TurboQuant, Quantised Graph | `binary` |
+| Quantised | BF16, SQ8 (exhaustive, IVF, HNSW), ZoomSQ8 (IVF, HNSW), PQ, OPQ, SOAR-PQ, SOAR-OPQ | `quantised` |
+| Binary | Bitwise (SimHash, PCA hashing, sign), RaBitQ (exhaustive, IVF, HNSW), SAQ (exhaustive, IVF, HNSW), TurboQuant, Quantised Graph | `binary` |
 | GPU (wgpu) | Exhaustive, IVF, CAGRA-style, NN-Descent and clustered NN-Descent kNN graphs | `gpu` |
 | GPU (MLX) | Exhaustive, IVF, CAGRA-style, NN-Descent | `mlx`, experimental |
 
@@ -39,6 +39,18 @@ cannot rule out are re-scored on that instead. With a store,
 `rerank_factor: None` reads exact distances only for candidates whose error
 bound still overlaps the current k-th distance; `Some(f)` keeps the fixed
 `k * f` shortlist.
+
+SAQ (Li et al., SIGMOD 2026) spends an average bit budget per dimension
+unevenly: the data are rotated into their principal components, and a
+dynamic programme gives the high-variance segments wider codes than the
+tail. Exhaustive and IVF SAQ re-rank from the same optional store; the HNSW
+variant needs `quantised` as well and answers from the codes alone.
+
+ZoomSQ8 is SQ8 for the low-dimensional embeddings single cell lives on (PCA,
+scVI, Harmony). Each vector is coded as its residual to a k-means cell
+centroid, with one step size per cell, so the grid follows the local density
+instead of spanning the whole dataset. Vectors that don't fit their cell's grid
+are kept exactly rather than clipped. IVF and HNSW variants, experimental.
 
 Every IVF-family index (CPU, wgpu, MLX) trains its cells with e-means by
 default (Bessa et al., 2026); `KMeansAlgorithm::Lloyd` in
@@ -151,16 +163,16 @@ Callers that carry verbosity as an integer (R or Python bindings) can use
 
 Against hnswlib, faiss, annoy, pynndescent and usearch on Fashion-MNIST, SIFT
 and GloVe, compared at equal recall:
-[comparison](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_comparison.md).
+[comparison](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_comparison.md).
 
 Internal gridsearches, per feature:
 
-- [Standard CPU indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_standard.md)
-- [Quantised](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_quantised.md)
-- [Binary](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_binary.md)
-- [GPU (wgpu)](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_gpu.md)
-- [MLX](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_mlx.md)
-- [kNN graph generation](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_knn_graph.md)
+- [Standard CPU indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_standard.md)
+- [Quantised](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_quantised.md)
+- [Binary](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_binary.md)
+- [GPU (wgpu)](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_gpu.md)
+- [MLX](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_mlx.md)
+- [kNN graph generation](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_knn_graph.md)
 
 These run on four synthetic datasets from the `synthetic` feature: Gaussian
 clusters joined by bridges, correlated anisotropic clusters (separates OPQ from
@@ -238,3 +250,14 @@ GPU and MLX indices hold device buffers and cannot be saved. Rebuild them.
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
+
+---
+
+<p align="center">
+  <a href="https://github.com/bixverse">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/bixverse/.github/main/profile/assets/bixverse-dark.png">
+      <img alt="Part of bixverse" src="https://raw.githubusercontent.com/bixverse/.github/main/profile/assets/bixverse-light.png" width="240">
+    </picture>
+  </a>
+</p>

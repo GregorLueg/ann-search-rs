@@ -1058,14 +1058,14 @@ impl<T: AnnSearchFloat> EntryScratch<T> {
 
 /// Query interface for the NN-Descent index.
 pub trait NNDescentQuery<T> {
-    /// Internal query dispatch (delegates to metric-specific implementation).
+    /// Internal query dispatch (delegates to the metric's distance).
     ///
     /// ### Params
     ///
     /// * `query_vec` - Query vector
-    /// * `query_norm` - Pre-computed L2 norm (Cosine only; ignored for Euclidean)
-    /// * `k` - Number of neighbours to return
-    /// * `ef` - Beam width for search
+    /// * `query_norm` - Pre-computed L2 norm (Cosine only; ignored otherwise)
+    /// * `k` - Number of neighbours to return, at least 1
+    /// * `epsilon` - Search bound relaxation, non-negative
     ///
     /// ### Returns
     ///
@@ -1075,42 +1075,7 @@ pub trait NNDescentQuery<T> {
         query_vec: &[T],
         query_norm: T,
         k: usize,
-        ef: usize,
-    ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors>;
-
-    /// Beam search using Euclidean distance.
-    fn query_euclidean(
-        &self,
-        query_vec: &[T],
-        k: usize,
-        ef: usize,
-        visited: &mut FixedBitSet,
-        candidates: &mut BinaryHeap<Reverse<(OrderedFloat<T>, usize)>>,
-        results: &mut BinaryHeap<(OrderedFloat<T>, usize)>,
-    ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors>;
-
-    /// Beam search using Manhattan distance.
-    fn query_manhattan(
-        &self,
-        query_vec: &[T],
-        k: usize,
-        ef: usize,
-        visited: &mut FixedBitSet,
-        candidates: &mut BinaryHeap<Reverse<(OrderedFloat<T>, usize)>>,
-        results: &mut BinaryHeap<(OrderedFloat<T>, usize)>,
-    ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors>;
-
-    /// Beam search using Cosine distance.
-    #[allow(clippy::too_many_arguments)]
-    fn query_cosine(
-        &self,
-        query_vec: &[T],
-        query_norm: T,
-        k: usize,
-        ef: usize,
-        visited: &mut FixedBitSet,
-        candidates: &mut BinaryHeap<Reverse<(OrderedFloat<T>, usize)>>,
-        results: &mut BinaryHeap<(OrderedFloat<T>, usize)>,
+        epsilon: T,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors>;
 }
 
@@ -1142,7 +1107,8 @@ pub trait NNDescentQuery<T> {
 /// block(s) owning its endpoints, and every block is applied by one task.
 #[cfg_attr(feature = "serialise", derive(serde::Serialize, serde::Deserialize))]
 pub struct NNDescent<T> {
-    /// Original vectors, flattened row-major
+    /// Vectors, flattened row-major, in leaf order. `original_ids` maps a row
+    /// back to its input position.
     pub vectors_flat: Vec<T>,
     /// Dimensionality of the vectors
     pub dim: usize,
@@ -1150,28 +1116,33 @@ pub struct NNDescent<T> {
     pub n: usize,
     /// Neighbours per node in the generated kNN graph
     pub k: usize,
-    /// Pre-computed L2 norms (Cosine only; empty for Euclidean)
+    /// Pre-computed L2 norms in leaf order (Cosine only; empty for Euclidean)
     pub norms: Vec<T>,
     /// Distance metric of the index
     metric: Dist,
     /// Forest used for graph initialisation and query entry points. Annoy for
-    /// Euclidean/Cosine, Kd for Manhattan. Trees only: leaf ids are original
-    /// ids and distances use `vectors_flat`. `None` only for the graph-only
+    /// Euclidean/Cosine, Kd for Manhattan. Trees only: leaf ids are rows of
+    /// `vectors_flat`. `None` only for the graph-only
     /// build, [`NNDescent::build_graph_only`], whose callers take the struct
     /// apart and never hand it out.
     forest: Option<Forest<T>>,
-    /// Flat kNN graph of size `n * k`, sorted per node, undiversified. What
-    /// `extract_knn`, `graph()` and NSG read.
+    /// Flat kNN graph of size `n * k`, sorted per node, undiversified, in
+    /// original row order and ids. What `extract_knn`, `graph()` and NSG read.
     pub(crate) graph: Vec<(u32, T)>,
-    /// Flat id-only adjacency of size `n * k` the query walks: the diversified
-    /// graph when `diversify_prob > 0`, otherwise the ids of `graph`.
+    /// Flat id-only adjacency of size `n * k` the query walks, in leaf order:
+    /// the diversified graph when `diversify_prob > 0`, otherwise the ids of
+    /// `graph`.
     /// Sentinel-padded. Queries never read the stored distances, so they are
     /// not kept here.
     query_graph: Vec<u32>,
     /// Whether construction converged
     converged: bool,
-    /// Original indices - for trait purposes
+    /// Input position of each row of `vectors_flat`
     original_ids: Vec<u32>,
+    /// Smallest non-zero edge distance in `graph`, the floor of the query's
+    /// epsilon bound. Derived from `graph`, so not serialised.
+    #[cfg_attr(feature = "serialise", serde(skip))]
+    min_edge_dist: f64,
 }
 
 ////////////////////
@@ -1250,7 +1221,10 @@ where
         verbosity: Verbosity,
     ) -> Result<Self, AnnSearchErrors> {
         let log = BuildLog::new("NNDescent index", verbosity);
-        let (vectors_flat, n, dim) = data.into_row_major();
+        let (mut vectors_flat, n, dim) = data.into_row_major();
+        // Leaf order puts graph neighbours near each other in memory, which
+        // both the descent's gathers and the query walk read.
+        let original_ids = permute_to_leaf_order(&mut vectors_flat, dim, metric, seed, verbosity);
 
         let norms = if metric == Dist::Cosine {
             (0..n)
@@ -1284,7 +1258,8 @@ where
             query_graph: Vec::new(),
             converged: false,
             forest: Some(forest),
-            original_ids: (0..n as u32).collect(),
+            original_ids: Vec::new(),
+            min_edge_dist: 0.0,
         };
 
         let start = Instant::now();
@@ -1315,6 +1290,8 @@ where
             graph.iter().map(|&(pid, _)| pid).collect()
         };
 
+        let graph = graph_to_original_order(&graph, k, &original_ids);
+        let min_edge_dist = min_edge_dist(&graph);
         log.finish();
 
         Ok(NNDescent {
@@ -1328,7 +1305,8 @@ where
             query_graph,
             converged,
             forest: builder.forest,
-            original_ids: (0..n as u32).collect(),
+            original_ids,
+            min_edge_dist,
         })
     }
 
@@ -1666,6 +1644,7 @@ where
             converged: false,
             forest: None,
             original_ids: Vec::new(),
+            min_edge_dist: 0.0,
         };
 
         let start = Instant::now();
@@ -2558,14 +2537,19 @@ where
         &self.query_graph[idx * self.k..(idx + 1) * self.k]
     }
 
-    /// Query for k nearest neighbours using beam search.
+    /// Query for k nearest neighbours.
+    ///
+    /// Walks the graph from the best `k` items of one forest leaf and stops
+    /// once no unexpanded candidate is within the current kth distance
+    /// relaxed by `epsilon` (pynndescent's search bound).
     ///
     /// ### Params
     ///
     /// * `query_vec` - Query vector (must match index dimensionality)
     /// * `k` - Number of neighbours to return
-    /// * `ef_search` - Beam width. Higher values improve recall at the
-    ///   cost of latency. Defaults to `max(2*k, 50)` clamped to 200.
+    /// * `epsilon` - Search bound relaxation. Higher values improve recall at
+    ///   the cost of latency; `0` is a greedy walk. Negative values count as
+    ///   `0`. Defaults to `0.2`.
     ///
     /// ### Returns
     ///
@@ -2574,12 +2558,17 @@ where
         &self,
         query_vec: &[T],
         k: usize,
-        ef_search: Option<usize>,
+        epsilon: Option<T>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         self.check_dim(query_vec.len())?;
 
         let k = k.min(self.n);
-        let ef = ef_search.unwrap_or_else(|| (k * 2).clamp(50, 200)).max(k);
+        if k == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let epsilon = epsilon
+            .unwrap_or_else(|| T::from_f64(DEFAULT_QUERY_EPSILON).unwrap())
+            .max(T::zero());
 
         let query_norm = if self.metric == Dist::Cosine {
             query_vec.iter().map(|x| *x * *x).sum::<T>().sqrt()
@@ -2587,8 +2576,11 @@ where
             T::one()
         };
 
-        #[allow(clippy::needless_question_mark)]
-        Ok(self.query_internal(query_vec, query_norm, k, ef)?)
+        let (mut ids, dists) = self.query_internal(query_vec, query_norm, k, epsilon)?;
+        for id in ids.iter_mut() {
+            *id = self.original_ids[*id] as usize;
+        }
+        Ok((ids, dists))
     }
 
     /// Query using a matrix row reference.
@@ -2600,22 +2592,22 @@ where
         &self,
         query_row: RowRef<T>,
         k: usize,
-        ef_search: Option<usize>,
+        epsilon: Option<T>,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
         if query_row.col_stride() == 1 {
             let slice =
                 unsafe { std::slice::from_raw_parts(query_row.as_ptr(), query_row.ncols()) };
-            return self.query(slice, k, ef_search);
+            return self.query(slice, k, epsilon);
         }
 
         let query_vec: Vec<T> = query_row.iter().cloned().collect();
-        self.query(&query_vec, k, ef_search)
+        self.query(&query_vec, k, epsilon)
     }
 
     /// Hand back the kNN graph exactly as NN-Descent built it.
     ///
     /// No re-query: this is the descent's own output, a single pass over the
-    /// graph. [`Self::generate_knn`] runs a beam search per point instead,
+    /// graph. [`Self::generate_knn`] runs a graph search per point instead,
     /// which lifts recall at a much higher cost.
     ///
     /// Rows can come back **shorter than `k`** where the descent never filled
@@ -2645,14 +2637,14 @@ where
 
     /// Generate a kNN graph by querying every vector in the index.
     ///
-    /// Each point runs a fresh beam search, so this refines the built graph
+    /// Each point runs a fresh graph search, so this refines the built graph
     /// rather than reading it back. See [`Self::extract_knn`] for the cheap
     /// path.
     ///
     /// ### Params
     ///
     /// * `k` - Number of neighbours per vector
-    /// * `ef_search` - Beam width, `None` for the default
+    /// * `epsilon` - Search bound relaxation, `None` for the default
     /// * `return_dist` - Whether to return distances
     /// * `verbosity` - Prints start, progress and end at `Normal`
     ///
@@ -2662,7 +2654,7 @@ where
     pub fn generate_knn(
         &self,
         k: usize,
-        ef_search: Option<usize>,
+        epsilon: Option<T>,
         return_dist: bool,
         verbosity: Verbosity,
     ) -> KnnOptionResult<T> {
@@ -2677,12 +2669,16 @@ where
 
                 progress.tick();
 
-                self.query(vec, k, ef_search)
+                self.query(vec, k, epsilon)
             })
             .collect::<Result<Vec<_>, AnnSearchErrors>>()?;
         progress.finish();
 
-        Ok(pack_knn_results(results, return_dist))
+        let mut ordered = vec![(Vec::new(), Vec::new()); self.n];
+        for (row, res) in results.into_iter().enumerate() {
+            ordered[self.original_ids[row] as usize] = res;
+        }
+        Ok(pack_knn_results(ordered, return_dist))
     }
 
     /// Returns the size of the index in bytes
@@ -2819,6 +2815,64 @@ impl<T: AnnSearchFloat> ApplySortedUpdates<T> for NNDescent<T> {
 // NNDescentQuery //
 ////////////////////
 
+/// Default query `epsilon`.
+const DEFAULT_QUERY_EPSILON: f64 = 0.2;
+
+/// Smallest non-zero edge distance of a flat kNN graph, `0` when there is
+/// none.
+///
+/// ### Params
+///
+/// * `graph` - Flat `(id, distance)` graph, sentinel-padded
+///
+/// ### Returns
+///
+/// The minimum as `f64`
+fn min_edge_dist<T: AnnSearchFloat>(graph: &[(u32, T)]) -> f64 {
+    graph
+        .iter()
+        .filter(|&&(pid, d)| pid as usize != SENTINEL_PID && d > T::zero())
+        .map(|&(_, d)| d.to_f64().unwrap())
+        .fold(None, |m: Option<f64>, d| {
+            Some(m.map_or(d, |m: f64| m.min(d)))
+        })
+        .unwrap_or(0.0)
+}
+
+/// Move a leaf-order kNN graph into input row order and ids.
+///
+/// ### Params
+///
+/// * `graph` - Flat `(id, distance)` graph of row stride `k`, sentinel-padded
+/// * `k` - Row stride
+/// * `new_to_old` - Input position of each leaf-order row
+///
+/// ### Returns
+///
+/// The same graph with rows and ids in input order.
+fn graph_to_original_order<T: AnnSearchFloat>(
+    graph: &[(u32, T)],
+    k: usize,
+    new_to_old: &[u32],
+) -> Vec<(u32, T)> {
+    let mut old_to_new = vec![0u32; new_to_old.len()];
+    for (new_id, &old_id) in new_to_old.iter().enumerate() {
+        old_to_new[old_id as usize] = new_id as u32;
+    }
+    let mut out = vec![(SENTINEL_PID as u32, T::max_value()); graph.len()];
+    out.par_chunks_mut(k)
+        .zip(old_to_new.par_iter())
+        .for_each(|(row, &new_id)| {
+            let src = &graph[new_id as usize * k..(new_id as usize + 1) * k];
+            for (slot, &(pid, d)) in row.iter_mut().zip(src) {
+                if pid as usize != SENTINEL_PID {
+                    *slot = (new_to_old[pid as usize], d);
+                }
+            }
+        });
+    out
+}
+
 /// Generates the `NNDescentQuery` impl for a concrete float type.
 macro_rules! impl_nndescent_query {
     ($float:ty, $cand_tls:ident, $res_tls:ident, $forest_tls:ident) => {
@@ -2828,285 +2882,180 @@ macro_rules! impl_nndescent_query {
                 query_vec: &[$float],
                 query_norm: $float,
                 k: usize,
-                ef: usize,
+                epsilon: $float,
             ) -> Result<(Vec<usize>, Vec<$float>), AnnSearchErrors> {
+                let dist4 = |ids: [usize; 4]| {
+                    self.query_distances_4_gathered(query_vec, ids, query_norm, self.metric)
+                };
+                Ok(match self.metric {
+                    Dist::SquaredEuclidean => self.search(
+                        query_vec,
+                        k,
+                        epsilon,
+                        |i| self.euclidean_distance_to_query(i, query_vec),
+                        dist4,
+                    ),
+                    Dist::Manhattan => self.search(
+                        query_vec,
+                        k,
+                        epsilon,
+                        |i| self.manhattan_distance_to_query(i, query_vec),
+                        dist4,
+                    ),
+                    Dist::Cosine => self.search(
+                        query_vec,
+                        k,
+                        epsilon,
+                        |i| self.cosine_distance_to_query(i, query_vec, query_norm),
+                        dist4,
+                    ),
+                })
+            }
+        }
+
+        impl NNDescent<$float> {
+            /// Graph walk with pynndescent's epsilon stop.
+            ///
+            /// Seeds from the best `k` items of one forest leaf, reusing the
+            /// distances the forest pass already computed. Keeps a size-`k`
+            /// result heap and an unbounded candidate queue, and stops once
+            /// the nearest unexpanded candidate is past
+            /// `top + epsilon * (top - min_edge_dist)`, `top` being the
+            /// current kth distance.
+            ///
+            /// ### Params
+            ///
+            /// * `query_vec` - Query vector
+            /// * `k` - Number of neighbours to return, at least 1
+            /// * `epsilon` - Search bound relaxation, non-negative
+            /// * `dist` - Distance from the query to an indexed vector
+            /// * `dist4` - The same for four gathered vectors at once
+            ///
+            /// ### Returns
+            ///
+            /// `(indices, distances)` sorted by distance ascending
+            #[inline(always)]
+            fn search(
+                &self,
+                query_vec: &[$float],
+                k: usize,
+                epsilon: $float,
+                dist: impl Fn(usize) -> $float,
+                dist4: impl Fn([usize; 4]) -> [$float; 4],
+            ) -> (Vec<usize>, Vec<$float>) {
                 QUERY_VISITED.with(|visited_cell| {
                     $cand_tls.with(|cand_cell| {
                         $res_tls.with(|res_cell| {
-                            let mut visited = visited_cell.borrow_mut();
-                            let mut candidates = cand_cell.borrow_mut();
-                            let mut results = res_cell.borrow_mut();
+                            $forest_tls.with(|forest_cell| {
+                                let mut visited = visited_cell.borrow_mut();
+                                let mut candidates = cand_cell.borrow_mut();
+                                let mut results = res_cell.borrow_mut();
+                                let mut scratch = forest_cell.borrow_mut();
 
-                            visited.clear();
-                            visited.grow(self.n);
-                            candidates.clear();
-                            results.clear();
+                                visited.clear();
+                                visited.grow(self.n);
+                                candidates.clear();
+                                results.clear();
 
-                            match self.metric {
-                                Dist::SquaredEuclidean => self.query_euclidean(
-                                    query_vec,
-                                    k,
-                                    ef,
-                                    &mut visited,
-                                    &mut candidates,
-                                    &mut results,
-                                ),
-                                Dist::Manhattan => self.query_manhattan(
-                                    query_vec,
-                                    k,
-                                    ef,
-                                    &mut visited,
-                                    &mut candidates,
-                                    &mut results,
-                                ),
-                                Dist::Cosine => self.query_cosine(
-                                    query_vec,
-                                    query_norm,
-                                    k,
-                                    ef,
-                                    &mut visited,
-                                    &mut candidates,
-                                    &mut results,
-                                ),
-                            }
+                                // A leaf budget of k is one leaf unless k
+                                // outgrows the leaf size.
+                                self.forest_entries(query_vec, k, k, &mut scratch);
+                                for &(d, i) in scratch.candidates.iter() {
+                                    if visited.contains(i) {
+                                        continue;
+                                    }
+                                    visited.insert(i);
+                                    candidates.push(Reverse((OrderedFloat(d), i)));
+                                    results.push((OrderedFloat(d), i));
+                                }
+
+                                let min_d = self.min_edge_dist as $float;
+                                let bound_of =
+                                    |results: &BinaryHeap<(OrderedFloat<$float>, usize)>| {
+                                        if results.len() < k {
+                                            <$float>::MAX
+                                        } else {
+                                            let top = results.peek().unwrap().0 .0;
+                                            top + epsilon * (top - min_d)
+                                        }
+                                    };
+                                let mut bound = bound_of(&results);
+                                let mut pending: Vec<usize> = Vec::with_capacity(self.k);
+                                let line_elems = 64 / std::mem::size_of::<$float>();
+                                let row_lines = self.dim.div_ceil(line_elems);
+                                let prefetch_lines = if row_lines <= 16 { row_lines } else { 8 };
+
+                                while let Some(Reverse((OrderedFloat(curr_dist), curr_idx))) =
+                                    candidates.pop()
+                                {
+                                    if curr_dist >= bound {
+                                        break;
+                                    }
+                                    // Every unvisited neighbour is scored, so
+                                    // gathering them first and scoring four at
+                                    // a time changes no result. Prefetching
+                                    // every gathered row (and the next node's
+                                    // adjacency) puts all their loads in flight
+                                    // at once. Rows past 16 lines only get the
+                                    // first 8: the hardware prefetcher streams
+                                    // the rest, and whole long rows were slower.
+                                    if let Some(Reverse((_, next))) = candidates.peek() {
+                                        prefetch_read(self.query_graph[*next * self.k..].as_ptr());
+                                    }
+                                    let nbrs = self.graph_neighbours(curr_idx);
+                                    pending.clear();
+                                    for &nbr in nbrs {
+                                        let nbr_idx = nbr as usize;
+                                        if nbr_idx == SENTINEL_PID || visited.contains(nbr_idx) {
+                                            continue;
+                                        }
+                                        visited.insert(nbr_idx);
+                                        let row = &self.vectors_flat
+                                            [nbr_idx * self.dim..(nbr_idx + 1) * self.dim];
+                                        for line in row.chunks(line_elems).take(prefetch_lines) {
+                                            prefetch_read(line.as_ptr());
+                                        }
+                                        pending.push(nbr_idx);
+                                    }
+                                    let mut r = 0;
+                                    while r < pending.len() {
+                                        let n_ids = (pending.len() - r).min(4);
+                                        let mut ids = [0usize; 4];
+                                        ids[..n_ids].copy_from_slice(&pending[r..r + n_ids]);
+                                        r += n_ids;
+                                        let ds = if n_ids == 4 {
+                                            dist4(ids)
+                                        } else {
+                                            let mut ds = [0.0; 4];
+                                            for t in 0..n_ids {
+                                                ds[t] = dist(ids[t]);
+                                            }
+                                            ds
+                                        };
+                                        for t in 0..n_ids {
+                                            let (d, nbr_idx) = (ds[t], ids[t]);
+                                            if d < bound {
+                                                if results.len() < k {
+                                                    results.push((OrderedFloat(d), nbr_idx));
+                                                } else if d < results.peek().unwrap().0 .0 {
+                                                    results.pop();
+                                                    results.push((OrderedFloat(d), nbr_idx));
+                                                }
+                                                candidates
+                                                    .push(Reverse((OrderedFloat(d), nbr_idx)));
+                                                bound = bound_of(&results);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let mut out: Vec<_> = results.drain().collect();
+                                out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                                out.into_iter().map(|(OrderedFloat(d), i)| (i, d)).unzip()
+                            })
                         })
                     })
                 })
-            }
-
-            #[inline(always)]
-            fn query_euclidean(
-                &self,
-                query_vec: &[$float],
-                k: usize,
-                ef: usize,
-                visited: &mut FixedBitSet,
-                candidates: &mut BinaryHeap<Reverse<(OrderedFloat<$float>, usize)>>,
-                results: &mut BinaryHeap<(OrderedFloat<$float>, usize)>,
-            ) -> Result<(Vec<usize>, Vec<$float>), AnnSearchErrors> {
-                let init_candidates = (ef / 2).max(2 * k).min(self.n);
-                let search_k = init_candidates * 3;
-                $forest_tls.with(|cell| -> Result<(), AnnSearchErrors> {
-                    let mut scratch = cell.borrow_mut();
-                    self.forest_entries(query_vec, init_candidates, search_k, &mut scratch);
-                    for &(_, entry_idx) in scratch.candidates.iter() {
-                        if entry_idx >= self.n || visited.contains(entry_idx) {
-                            continue;
-                        }
-                        visited.insert(entry_idx);
-                        let dist = self.euclidean_distance_to_query(entry_idx, query_vec);
-                        candidates.push(Reverse((OrderedFloat(dist), entry_idx)));
-                        results.push((OrderedFloat(dist), entry_idx));
-                    }
-                    Ok(())
-                })?;
-
-                while results.len() > ef {
-                    results.pop();
-                }
-
-                let mut lower_bound = if results.len() >= ef {
-                    results.peek().unwrap().0 .0
-                } else {
-                    <$float>::MAX
-                };
-
-                while let Some(Reverse((OrderedFloat(curr_dist), curr_idx))) = candidates.pop() {
-                    if curr_dist > lower_bound {
-                        break;
-                    }
-
-                    for &nbr in self.graph_neighbours(curr_idx) {
-                        let nbr_idx = nbr as usize;
-                        if nbr_idx == SENTINEL_PID || visited.contains(nbr_idx) {
-                            continue;
-                        }
-                        visited.insert(nbr_idx);
-
-                        let dist = self.euclidean_distance_to_query(nbr_idx, query_vec);
-
-                        if dist < lower_bound || results.len() < ef {
-                            candidates.push(Reverse((OrderedFloat(dist), nbr_idx)));
-
-                            if results.len() < ef {
-                                results.push((OrderedFloat(dist), nbr_idx));
-                                if results.len() == ef {
-                                    lower_bound = results.peek().unwrap().0 .0;
-                                }
-                            } else if dist < lower_bound {
-                                results.pop();
-                                results.push((OrderedFloat(dist), nbr_idx));
-                                lower_bound = results.peek().unwrap().0 .0;
-                            }
-                        }
-                    }
-                }
-
-                let mut final_results: Vec<_> = results.drain().collect();
-                final_results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                final_results.truncate(k);
-
-                Ok(final_results
-                    .into_iter()
-                    .map(|(OrderedFloat(d), i)| (i, d))
-                    .unzip())
-            }
-
-            #[inline(always)]
-            fn query_manhattan(
-                &self,
-                query_vec: &[$float],
-                k: usize,
-                ef: usize,
-                visited: &mut FixedBitSet,
-                candidates: &mut BinaryHeap<Reverse<(OrderedFloat<$float>, usize)>>,
-                results: &mut BinaryHeap<(OrderedFloat<$float>, usize)>,
-            ) -> Result<(Vec<usize>, Vec<$float>), AnnSearchErrors> {
-                let init_candidates = (ef / 2).max(2 * k).min(self.n);
-                let search_k = init_candidates * 3;
-                $forest_tls.with(|cell| -> Result<(), AnnSearchErrors> {
-                    let mut scratch = cell.borrow_mut();
-                    self.forest_entries(query_vec, init_candidates, search_k, &mut scratch);
-                    for &(_, entry_idx) in scratch.candidates.iter() {
-                        if entry_idx >= self.n || visited.contains(entry_idx) {
-                            continue;
-                        }
-                        visited.insert(entry_idx);
-                        let dist = self.manhattan_distance_to_query(entry_idx, query_vec);
-                        candidates.push(Reverse((OrderedFloat(dist), entry_idx)));
-                        results.push((OrderedFloat(dist), entry_idx));
-                    }
-                    Ok(())
-                })?;
-
-                while results.len() > ef {
-                    results.pop();
-                }
-
-                let mut lower_bound = if results.len() >= ef {
-                    results.peek().unwrap().0 .0
-                } else {
-                    <$float>::MAX
-                };
-
-                while let Some(Reverse((OrderedFloat(curr_dist), curr_idx))) = candidates.pop() {
-                    if curr_dist > lower_bound {
-                        break;
-                    }
-
-                    for &nbr in self.graph_neighbours(curr_idx) {
-                        let nbr_idx = nbr as usize;
-                        if nbr_idx == SENTINEL_PID || visited.contains(nbr_idx) {
-                            continue;
-                        }
-                        visited.insert(nbr_idx);
-
-                        let dist = self.manhattan_distance_to_query(nbr_idx, query_vec);
-
-                        if dist < lower_bound || results.len() < ef {
-                            candidates.push(Reverse((OrderedFloat(dist), nbr_idx)));
-
-                            if results.len() < ef {
-                                results.push((OrderedFloat(dist), nbr_idx));
-                                if results.len() == ef {
-                                    lower_bound = results.peek().unwrap().0 .0;
-                                }
-                            } else if dist < lower_bound {
-                                results.pop();
-                                results.push((OrderedFloat(dist), nbr_idx));
-                                lower_bound = results.peek().unwrap().0 .0;
-                            }
-                        }
-                    }
-                }
-
-                let mut final_results: Vec<_> = results.drain().collect();
-                final_results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                final_results.truncate(k);
-
-                Ok(final_results
-                    .into_iter()
-                    .map(|(OrderedFloat(d), i)| (i, d))
-                    .unzip())
-            }
-
-            #[inline(always)]
-            fn query_cosine(
-                &self,
-                query_vec: &[$float],
-                query_norm: $float,
-                k: usize,
-                ef: usize,
-                visited: &mut FixedBitSet,
-                candidates: &mut BinaryHeap<Reverse<(OrderedFloat<$float>, usize)>>,
-                results: &mut BinaryHeap<(OrderedFloat<$float>, usize)>,
-            ) -> Result<(Vec<usize>, Vec<$float>), AnnSearchErrors> {
-                let init_candidates = (ef / 2).max(2 * k).min(self.n);
-                let search_k = init_candidates * 3;
-                $forest_tls.with(|cell| -> Result<(), AnnSearchErrors> {
-                    let mut scratch = cell.borrow_mut();
-                    self.forest_entries(query_vec, init_candidates, search_k, &mut scratch);
-                    for &(_, entry_idx) in scratch.candidates.iter() {
-                        if entry_idx >= self.n || visited.contains(entry_idx) {
-                            continue;
-                        }
-                        visited.insert(entry_idx);
-                        let dist = self.cosine_distance_to_query(entry_idx, query_vec, query_norm);
-                        candidates.push(Reverse((OrderedFloat(dist), entry_idx)));
-                        results.push((OrderedFloat(dist), entry_idx));
-                    }
-                    Ok(())
-                })?;
-
-                while results.len() > ef {
-                    results.pop();
-                }
-
-                let mut lower_bound = if results.len() >= ef {
-                    results.peek().unwrap().0 .0
-                } else {
-                    <$float>::MAX
-                };
-
-                while let Some(Reverse((OrderedFloat(curr_dist), curr_idx))) = candidates.pop() {
-                    if curr_dist > lower_bound {
-                        break;
-                    }
-
-                    for &nbr in self.graph_neighbours(curr_idx) {
-                        let nbr_idx = nbr as usize;
-                        if nbr_idx == SENTINEL_PID || visited.contains(nbr_idx) {
-                            continue;
-                        }
-                        visited.insert(nbr_idx);
-
-                        let dist = self.cosine_distance_to_query(nbr_idx, query_vec, query_norm);
-
-                        if dist < lower_bound || results.len() < ef {
-                            candidates.push(Reverse((OrderedFloat(dist), nbr_idx)));
-
-                            if results.len() < ef {
-                                results.push((OrderedFloat(dist), nbr_idx));
-                                if results.len() == ef {
-                                    lower_bound = results.peek().unwrap().0 .0;
-                                }
-                            } else if dist < lower_bound {
-                                results.pop();
-                                results.push((OrderedFloat(dist), nbr_idx));
-                                lower_bound = results.peek().unwrap().0 .0;
-                            }
-                        }
-                    }
-                }
-
-                let mut final_results: Vec<_> = results.drain().collect();
-                final_results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                final_results.truncate(k);
-
-                Ok(final_results
-                    .into_iter()
-                    .map(|(OrderedFloat(d), i)| (i, d))
-                    .unzip())
             }
         }
     };
@@ -3140,7 +3089,6 @@ where
         query_vec: &[T],
         k: usize,
     ) -> Result<(Vec<usize>, Vec<T>), AnnSearchErrors> {
-        // Default budget
         self.query(query_vec, k, None)
     }
 
@@ -3177,6 +3125,11 @@ where
     type Elem = T;
 
     const KIND: &'static str = "nndescent";
+
+    fn load_aux(&mut self, _dir: &std::path::Path) -> Result<(), AnnSearchErrors> {
+        self.min_edge_dist = min_edge_dist(&self.graph);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3190,6 +3143,14 @@ mod tests {
             1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0,
         ];
         Mat::from_fn(5, 3, |i, j| data[i * 3 + j])
+    }
+
+    /// Input rows flattened row-major. The index holds its own rows in leaf
+    /// order, so tests that check `graph` against the data read these.
+    fn row_major(mat: &Mat<f32>) -> Vec<f32> {
+        (0..mat.nrows())
+            .flat_map(|i| (0..mat.ncols()).map(move |j| mat[(i, j)]))
+            .collect()
     }
 
     /// Return the non-sentinel neighbours for node `i`.
@@ -3271,7 +3232,7 @@ mod tests {
         .unwrap();
 
         let query = vec![1.0, 0.0, 0.0];
-        let (indices, distances) = index.query(&query, 3, Some(50)).unwrap();
+        let (indices, distances) = index.query(&query, 3, None).unwrap();
 
         assert_eq!(indices.len(), 3);
         assert_eq!(distances.len(), 3);
@@ -3974,6 +3935,7 @@ mod tests {
         );
 
         let dim = index.dim;
+        let input = row_major(&mat);
         for i in 0..index.n {
             for &(pid, d) in &index.graph[i * index.k..(i + 1) * index.k] {
                 let pid = pid as usize;
@@ -3981,8 +3943,8 @@ mod tests {
                     continue;
                 }
                 let exact = f32::euclidean_simd(
-                    &index.vectors_flat[i * dim..(i + 1) * dim],
-                    &index.vectors_flat[pid * dim..(pid + 1) * dim],
+                    &input[i * dim..(i + 1) * dim],
+                    &input[pid * dim..(pid + 1) * dim],
                 );
                 let rel = (d - exact).abs() / exact.max(f32::MIN_POSITIVE);
                 assert!(
@@ -4016,10 +3978,11 @@ mod tests {
         let k = index.k;
         let dim = index.dim;
         let rows = index.extract_knn(None, false, false).0;
+        let input = row_major(&mat);
         let mut hits = 0usize;
         let mut total = 0usize;
         for i in 0..index.n {
-            let query = &index.vectors_flat[i * dim..(i + 1) * dim];
+            let query = &input[i * dim..(i + 1) * dim];
             let (truth, _) = index.exhaustive_query(query, k + 1).unwrap();
             let truth: Vec<usize> = truth.into_iter().filter(|&j| j != i).take(k).collect();
             for t in &truth {
@@ -4059,6 +4022,7 @@ mod tests {
         );
 
         let dim = index.dim;
+        let input = row_major(&mat);
         for i in 0..index.n {
             for &(pid, d) in &index.graph[i * index.k..(i + 1) * index.k] {
                 let pid = pid as usize;
@@ -4066,8 +4030,8 @@ mod tests {
                     continue;
                 }
                 let exact = f32::euclidean_simd(
-                    &index.vectors_flat[i * dim..(i + 1) * dim],
-                    &index.vectors_flat[pid * dim..(pid + 1) * dim],
+                    &input[i * dim..(i + 1) * dim],
+                    &input[pid * dim..(pid + 1) * dim],
                 );
                 assert_eq!(d, exact);
             }

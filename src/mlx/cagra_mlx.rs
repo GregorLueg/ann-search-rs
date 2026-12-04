@@ -20,10 +20,11 @@
 //! search falls back to the medoid plus random nodes.
 
 use rand::{rngs::SmallRng, Rng, SeedableRng};
+use std::cell::RefCell;
 
 use crate::mlx::ffi::*;
 use crate::prelude::*;
-use crate::utils::rp_forest::ForestRouter;
+use crate::utils::rp_forest::{flatten_router, FlatRouter, ForestRouter};
 use crate::utils::DimensionValidation;
 
 ////////////
@@ -46,8 +47,29 @@ const HASH_SIZE: usize = 1024;
 /// Smallest hash table the plan will shrink to before giving up
 const MIN_HASH_SIZE: usize = 128;
 
+/// Visited table size on mid-width rows ([`LPN_MID`]), which want the larger
+/// footprint anyway (see [`MID_MIN_TG_BYTES`]); fewer resets come with it.
+const MID_HASH_SIZE: usize = 2048;
+
+/// Threadgroup bytes reserved per query on mid-width rows. The search is
+/// gather-bound, and on those rows fewer resident SIMD groups per core ran
+/// faster at the same number of distances; on narrow and wide rows more
+/// groups won, so they get no reserve.
+const MID_MIN_TG_BYTES: usize = 11 * 1024;
+
 /// Beam entries expanded per iteration
 const EXPAND_PER_ITER: usize = 3;
+
+/// Floor on the beam slots rescored from f32 after an fp16 walk
+const RERANK_MIN: usize = 32;
+
+/// Largest finite fp16 value; data past it keeps the f32 walk
+const F16_MAX: f32 = 65504.0;
+
+/// With `half_vectors: None`, the fp16 copy is made only if the device's
+/// active memory plus the copy stays under this share of its recommended
+/// working set.
+pub const HALF_BUDGET_FRACTION: f64 = 0.8;
 
 /// Number of entry points per query
 pub const N_ENTRY_POINTS_MLX: usize = 8;
@@ -78,16 +100,20 @@ const LPN_WIDE: usize = 8;
 /// reject at compile time. Inputs the kernel casts are padded to this.
 const MLX_DEVICE_MIN_ELEMS: usize = 8;
 
-/// Marks an empty graph slot, beam slot or output slot.
-const SENTINEL: u32 = 0x7FFF_FFFF;
-
 /// Metal body of the beam search. Template args: `DIM4` (padded dim / 4),
 /// `DEG` (graph degree), `BW` (beam width), `HASH` (table size, power of 2),
 /// `EXPAND` (parents per iteration), `N_ENTRY`, `MAX_ITERS`, `COSINE`,
 /// `K_OUT`, `N` (graph size), `LPN` (lanes per scored neighbour, a power of 2
 /// up to 32, see [`lanes_per_neighbour`]), `R_TREES` and `R_DEPTH` (router
-/// shape, `R_TREES = 0` when not routed), `KEEP` (routed candidates kept) and
-/// `ENTRIES_ONLY` (stop after routing and write the kept entries out).
+/// shape, `R_TREES = 0` when not routed), `KEEP` (routed candidates kept),
+/// `ENTRIES_ONLY` (stop after routing and write the kept entries out),
+/// `RERANK` and `RR` (rescore the first `RR` beam slots from `vexact`). `VT4`
+/// is the `vectors` element type, `half4` or `float4`, prepended as a define.
+///
+/// The walk reads `vectors`, which may be fp16; the query stays f32. With
+/// `RERANK` the first `RR` beam slots are rescored from the f32 `vexact` at
+/// the end and ranked again, so returned distances and their order are
+/// exact.
 ///
 /// Semantics follow the wgpu kernel: entries seed the beam, each iteration
 /// claims the `EXPAND` best unexpanded beam entries, scores their unvisited
@@ -121,9 +147,13 @@ const BEAM_SOURCE: &str = r#"
     threadgroup atomic_uint vis[HASH];
     constexpr int CAND = TOTAL > 32 ? TOTAL : 32;
     threadgroup uint cand[CAND];
+    // Occupancy reserve, never read for its contents: it only lowers how many
+    // SIMD groups share a core. Touched so the compiler keeps the allocation.
+    threadgroup uint occ[OCC];
+    if (OCC > 1) occ[lane % OCC] = lane;
 
     const device float4* q4 = (const device float4*)queries + (ulong)(qbase[0] + qi) * DIM4;
-    const device float4* v4 = (const device float4*)vectors;
+    const device VT4* v4 = (const device VT4*)vectors;
     for (uint i = lane; i < DIM4; i += 32) sq[i] = q4[i];
     for (uint i = lane; i < HASH; i += 32) atomic_store_explicit(&vis[i], SENT, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -150,13 +180,13 @@ const BEAM_SOURCE: &str = r#"
 
     // One lane, whole row.
     #define DIST(NODE, OUT) { \
-        const device float4* x4_ = v4 + (ulong)(NODE) * DIM4; \
+        const device VT4* x4_ = v4 + (ulong)(NODE) * DIM4; \
         float s_ = 0.0f; \
         if (COSINE) { \
-            for (int i_ = 0; i_ < DIM4; i_++) s_ += dot(sq[i_], x4_[i_]); \
+            for (int i_ = 0; i_ < DIM4; i_++) s_ += dot(sq[i_], float4(x4_[i_])); \
             OUT = 1.0f - s_ / (qnorm * norms[NODE]); \
         } else { \
-            for (int i_ = 0; i_ < DIM4; i_++) { float4 d_ = sq[i_] - x4_[i_]; s_ += dot(d_, d_); } \
+            for (int i_ = 0; i_ < DIM4; i_++) { float4 d_ = sq[i_] - float4(x4_[i_]); s_ += dot(d_, d_); } \
             OUT = s_; \
         } \
     }
@@ -166,10 +196,11 @@ const BEAM_SOURCE: &str = r#"
     #define COOP_DIST(VALID, NODE, OUT) { \
         float a_ = 0.0f; \
         if (VALID) { \
-            const device float4* x4_ = v4 + (ulong)(NODE) * DIM4; \
+            const device VT4* x4_ = v4 + (ulong)(NODE) * DIM4; \
             for (uint i_ = sub; i_ < (uint)DIM4; i_ += LPN) { \
-                if (COSINE) a_ += dot(sq[i_], x4_[i_]); \
-                else { float4 d_ = sq[i_] - x4_[i_]; a_ += dot(d_, d_); } \
+                float4 xv_ = float4(x4_[i_]); \
+                if (COSINE) a_ += dot(sq[i_], xv_); \
+                else { float4 d_ = sq[i_] - xv_; a_ += dot(d_, d_); } \
             } \
         } \
         for (uint o_ = LPN / 2; o_ > 0; o_ >>= 1) a_ += simd_shuffle_xor(a_, (ushort)o_); \
@@ -359,11 +390,57 @@ const BEAM_SOURCE: &str = r#"
 
     device uint* oi = out_idx + (ulong)qi * K_OUT;
     device float* od = out_dist + (ulong)qi * K_OUT;
-    for (int b = 0; b < BPL; b++) {
-        uint slot = (uint)b * 32 + lane;
-        if (slot < (uint)K_OUT && slot < (uint)BW) { oi[slot] = bi[b]; od[slot] = bd[b]; }
+    if (RERANK) {
+        // Exact rescoring of the beam from the f32 copy, then a rank by
+        // (distance, slot) so the write needs no sort.
+        // Only the first RR slots: the rest go to the back of the ranking.
+        const device float4* e4 = (const device float4*)vexact;
+        for (int b = 0; b < BPL; b++) {
+            float nd = INFINITY;
+            for (uint j = 0; j < 32u / NPP; j++) {
+                uint src = j * NPP + grp;
+                uint id = simd_shuffle(bi[b], (ushort)src);
+                bool ok = (uint)b * 32 + src < (uint)RR && id != SENT;
+                float a = 0.0f;
+                if (ok) {
+                    const device float4* x4_ = e4 + (ulong)id * DIM4;
+                    for (uint i_ = sub; i_ < (uint)DIM4; i_ += LPN) {
+                        if (COSINE) a += dot(sq[i_], x4_[i_]);
+                        else { float4 d_ = sq[i_] - x4_[i_]; a += dot(d_, d_); }
+                    }
+                }
+                for (uint o_ = LPN / 2; o_ > 0; o_ >>= 1) a += simd_shuffle_xor(a, (ushort)o_);
+                if (COSINE && ok) a = 1.0f - a / (qnorm * norms[id]);
+                if (!ok) a = INFINITY;
+                float got = simd_shuffle(a, (ushort)((lane % NPP) * LPN));
+                if (lane / NPP == j) nd = got;
+            }
+            bd[b] = nd;
+        }
+        uint rk[BPL];
+        for (int b = 0; b < BPL; b++) rk[b] = 0;
+        for (int b2 = 0; b2 < BPL; b2++) {
+            for (ushort l2 = 0; l2 < 32; l2++) {
+                float d2 = simd_shuffle(bd[b2], l2);
+                uint s2 = (uint)b2 * 32 + l2;
+                for (int b = 0; b < BPL; b++) {
+                    uint s1 = (uint)b * 32 + lane;
+                    rk[b] += (uint)(d2 < bd[b] || (d2 == bd[b] && s2 < s1));
+                }
+            }
+        }
+        for (int b = 0; b < BPL; b++) {
+            uint slot = (uint)b * 32 + lane;
+            if (slot < (uint)BW && rk[b] < (uint)K_OUT) { oi[rk[b]] = bi[b]; od[rk[b]] = bd[b]; }
+        }
+    } else {
+        for (int b = 0; b < BPL; b++) {
+            uint slot = (uint)b * 32 + lane;
+            if (slot < (uint)K_OUT && slot < (uint)BW) { oi[slot] = bi[b]; od[slot] = bd[b]; }
+        }
     }
     for (uint s = (uint)BW + lane; s < (uint)K_OUT; s += 32) { oi[s] = SENT; od[s] = INFINITY; }
+    if (OCC > 1 && lane == 0 && occ[0] == SENT) od[0] = INFINITY;
 "#;
 
 ////////////
@@ -384,6 +461,11 @@ pub struct CagraMlxSearchParams {
     /// Number of beam entries expanded per iteration. Defaults to
     /// `EXPAND_PER_ITER`.
     pub expand_per_iter: Option<usize>,
+    /// Walk the graph on an fp16 copy of the vectors and rescore the head of
+    /// the beam in f32. `Some(true)` or `Some(false)` forces it; `None` makes
+    /// the copy only while it keeps the device under
+    /// `HALF_BUDGET_FRACTION` of its recommended working set.
+    pub half_vectors: Option<bool>,
 }
 
 impl CagraMlxSearchParams {
@@ -397,6 +479,8 @@ impl CagraMlxSearchParams {
     /// * `n_entry_points` - Number of entry points to use in the CAGRA graph.
     /// * `expand_per_iter` - Number of beam entries to expand per iteration.
     ///   Usually something between 1 to 4.
+    /// * `half_vectors` - Search on an fp16 copy of the vectors. `None` decides
+    ///   from the device memory budget.
     ///
     /// ### Returns
     ///
@@ -406,12 +490,14 @@ impl CagraMlxSearchParams {
         max_beam_iters: Option<usize>,
         n_entry_points: Option<usize>,
         expand_per_iter: Option<usize>,
+        half_vectors: Option<bool>,
     ) -> Self {
         Self {
             beam_width,
             max_beam_iters,
             n_entry_points,
             expand_per_iter,
+            half_vectors,
         }
     }
 
@@ -450,13 +536,13 @@ impl CagraMlxSearchParams {
     /// Params with beam width and iterations scaled appropriately
     pub fn from_k(k_out: usize) -> Self {
         let beam_width = k_out.max(BEAM_WIDTH) * 2;
-        Self::new(Some(beam_width), Some(beam_width * 3), None, None)
+        Self::new(Some(beam_width), Some(beam_width * 3), None, None, None)
     }
 }
 
 impl Default for CagraMlxSearchParams {
     fn default() -> Self {
-        Self::new(None, None, None, None)
+        Self::new(None, None, None, None, None)
     }
 }
 
@@ -567,49 +653,7 @@ fn upload_u32(data: &[u32]) -> Array {
     Array::from_u32(&v, &[v.len() as i32])
 }
 
-/// Self-query entry points, the scheme `NNDescentGpu::self_query_gpu` uses:
-/// the node itself, then `n_entry - 1` strided picks from its row of
-/// `rows`, topped up with LCG-random nodes.
-///
-/// ### Params
-///
-/// * `rows` - Flat `n * row_len` neighbour ids, `0x7FFFFFFF` in empty slots
-///   (the wgpu path passes the NN-Descent kNN graph)
-/// * `row_len` - Ids per row
-/// * `n` - Number of nodes
-/// * `n_entry` - Entry points per node, at least 1
-/// * `seed` - Seed for the top-up
-///
-/// ### Returns
-///
-/// Flat `[n * n_entry]` node ids
-pub fn self_entry_points(
-    rows: &[u32],
-    row_len: usize,
-    n: usize,
-    n_entry: usize,
-    seed: usize,
-) -> Vec<u32> {
-    let mut out = Vec::with_capacity(n * n_entry);
-    for i in 0..n {
-        let valid: Vec<u32> = rows[i * row_len..(i + 1) * row_len]
-            .iter()
-            .copied()
-            .filter(|&p| p != SENTINEL)
-            .collect();
-        let remaining = n_entry - 1;
-        let stride = (valid.len() / remaining.max(1)).max(1);
-        let start = out.len();
-        out.push(i as u32);
-        out.extend((0..remaining).filter_map(|j| valid.get(j * stride).copied()));
-        let mut rng_val = (i as u32) ^ (seed as u32);
-        while out.len() - start < n_entry {
-            rng_val = rng_val.wrapping_mul(1664525).wrapping_add(1013904223);
-            out.push(rng_val % n as u32);
-        }
-    }
-    out
-}
+pub use crate::utils::rp_forest::self_entry_points;
 
 ////////////////////
 // CagraSearchMlx //
@@ -643,8 +687,15 @@ pub struct CagraSearchMlx {
     graph: Array,
     /// Forest router on the device, if attached
     router: Option<RouterMlx>,
-    /// Beam search kernel, see [`BEAM_SOURCE`]
+    /// fp16 copy of `vectors` for the walk, made on the first search that
+    /// asks for it
+    vectors_half: RefCell<Option<Array>>,
+    /// Whether every value fits fp16, so the copy may be made at all
+    half_in_range: bool,
+    /// Beam search kernel over f32 vectors, see [`BEAM_SOURCE`]
     kernel: MetalKernel,
+    /// The same kernel over the fp16 copy
+    kernel_half: MetalKernel,
     /// Stream every op runs on. Declared last so it drops after the arrays.
     stream: Stream,
 }
@@ -769,7 +820,12 @@ impl CagraSearchMlx {
             Array::from_f32(&[0.0], &[1])
         };
         let graph = Array::from_u32(&nav_graph, &[n as i32, degree as i32]);
+        let half_in_range = vectors_flat.iter().all(|x| x.abs() <= F16_MAX);
         eval_all(&[&vectors, &norms, &graph], false)?;
+        let names = [
+            "vectors", "norms", "graph", "queries", "entries", "qbase", "rproj", "rmed", "loff",
+            "lids", "vexact",
+        ];
 
         Ok(Self {
             n,
@@ -783,14 +839,19 @@ impl CagraSearchMlx {
             norms,
             graph,
             router: None,
+            vectors_half: RefCell::new(None),
+            half_in_range,
             kernel: MetalKernel::new(
                 "cagra_beam_search",
-                &[
-                    "vectors", "norms", "graph", "queries", "entries", "qbase", "rproj", "rmed",
-                    "loff", "lids",
-                ],
+                &names,
                 &["out_idx", "out_dist"],
-                BEAM_SOURCE,
+                &format!("#define VT4 float4\n{BEAM_SOURCE}"),
+            ),
+            kernel_half: MetalKernel::new(
+                "cagra_beam_search_half",
+                &names,
+                &["out_idx", "out_dist"],
+                &format!("#define VT4 half4\n{BEAM_SOURCE}"),
             ),
             stream,
         })
@@ -811,31 +872,14 @@ impl CagraSearchMlx {
         &mut self,
         router: &ForestRouter<f32>,
     ) -> Result<(), AnnSearchErrors> {
-        let (vecs, medians, leaves, depth) = router.parts();
-        let n_trees = vecs.len();
-        let n_part = 1usize << depth;
-        let mut proj = vec![0.0f32; n_trees * depth * self.dim_padded];
-        let mut med = vec![0.0f32; n_trees * (n_part - 1)];
-        let mut offsets = Vec::with_capacity(n_trees * (n_part + 1));
-        let mut ids = Vec::new();
-        for t in 0..n_trees {
-            for l in 0..depth {
-                let row = (t * depth + l) * self.dim_padded;
-                proj[row..row + self.dim].copy_from_slice(&vecs[t][l]);
-                let m = t * (n_part - 1) + (1 << l) - 1;
-                med[m..m + medians[t][l].len()].copy_from_slice(&medians[t][l]);
-            }
-            for p in 0..n_part {
-                offsets.push(ids.len() as u32);
-                if let Some(leaf) = leaves[t].get(p) {
-                    ids.extend_from_slice(leaf);
-                }
-            }
-            offsets.push(ids.len() as u32);
-        }
-        if ids.is_empty() {
-            ids.push(SENTINEL);
-        }
+        let FlatRouter {
+            proj,
+            med,
+            offsets,
+            ids,
+            n_trees,
+            depth,
+        } = flatten_router(router, self.dim_padded);
         let r = RouterMlx {
             proj: upload_rows(&proj, n_trees * depth, self.dim_padded, self.dim_padded),
             med: Array::from_f32(&med, &[med.len() as i32]),
@@ -946,7 +990,7 @@ impl CagraSearchMlx {
         n_queries: usize,
         n_entry: usize,
     ) -> Result<Vec<Vec<usize>>, AnnSearchErrors> {
-        let params = CagraMlxSearchParams::new(None, None, Some(n_entry), None);
+        let params = CagraMlxSearchParams::new(None, None, Some(n_entry), None, None);
         let queries = upload_rows(queries_flat, n_queries, self.dim, self.dim_padded);
         let entries = vec![self.medoid; n_queries];
         let keep = n_entry - 1;
@@ -1023,6 +1067,41 @@ impl CagraSearchMlx {
     /// ### Returns
     ///
     /// `(indices, distances)` per query, ascending, unfilled slots dropped
+    /// Whether this search walks on the fp16 copy, making the copy if needed.
+    ///
+    /// ### Params
+    ///
+    /// * `choice` - `half_vectors` from the search parameters
+    ///
+    /// ### Returns
+    ///
+    /// `true` when the fp16 copy is resident and should be used
+    fn resolve_half(&self, choice: Option<bool>) -> Result<bool, AnnSearchErrors> {
+        if choice == Some(false) {
+            return Ok(false);
+        }
+        if self.vectors_half.borrow().is_some() {
+            return Ok(true);
+        }
+        if !self.half_in_range {
+            if choice == Some(true) {
+                println!("[WARNING] half_vectors: a value exceeds the fp16 range; searching on f32");
+            }
+            return Ok(false);
+        }
+        let extra = self.n * self.dim_padded * 2;
+        let fits = memory_budget().is_none_or(|(active, budget)| {
+            (active + extra) as f64 <= HALF_BUDGET_FRACTION * budget as f64
+        });
+        if choice.is_none() && !fits {
+            return Ok(false);
+        }
+        let h = self.vectors.astype(MLX_FLOAT16, &self.stream)?;
+        eval_all(&[&h], false)?;
+        *self.vectors_half.borrow_mut() = Some(h);
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -1047,13 +1126,26 @@ impl CagraSearchMlx {
             return Ok((vec![Vec::new(); n_queries], vec![Vec::new(); n_queries]));
         }
         let expand = expand.max(1);
+        let half = self.resolve_half(params.half_vectors)?;
+        let lpn = lanes_per_neighbour(self.dim_padded);
+        let total_slots = (expand * self.degree).max(32);
+        let hash_pref = if lpn == LPN_MID {
+            hash_pref.max(MID_HASH_SIZE)
+        } else {
+            hash_pref
+        };
         let hash_size = plan_beam_search_threadgroup(
             self.dim_padded,
-            (expand * self.degree).max(32),
+            total_slots,
             hash_pref.max((2 * (width + expand * self.degree)).next_power_of_two()),
             MLX_MAX_THREADGROUP_BYTES,
         )?;
-        let lpn = lanes_per_neighbour(self.dim_padded);
+        let occ_words = if lpn == LPN_MID {
+            let used = (self.dim_padded + total_slots + hash_size) * size_of::<u32>();
+            MID_MIN_TG_BYTES.saturating_sub(used) / size_of::<u32>()
+        } else {
+            0
+        };
         let template = [
             ("DIM4", (self.dim_padded / 4) as i32),
             ("DEG", self.degree as i32),
@@ -1070,12 +1162,20 @@ impl CagraSearchMlx {
             ("R_DEPTH", router.map_or(0, |r| r.depth) as i32),
             ("KEEP", keep as i32),
             ("ENTRIES_ONLY", entries_only as i32),
+            ("OCC", occ_words.max(1) as i32),
+            ("RERANK", half as i32),
+            ("RR", width.max(1).min((2 * k).max(RERANK_MIN)) as i32),
         ];
         let dummy_f = upload_rows(&[], 0, 4, 4);
         let dummy_u = upload_u32(&[]);
         let (rproj, rmed, loff, lids) = match router {
             Some(r) => (&r.proj, &r.med, &r.offsets, &r.ids),
             None => (&dummy_f, &dummy_f, &dummy_u, &dummy_u),
+        };
+        let half_guard = self.vectors_half.borrow();
+        let (kernel, walk) = match half_guard.as_ref().filter(|_| half) {
+            Some(h) => (&self.kernel_half, h),
+            None => (&self.kernel, &self.vectors),
         };
         let mut pending = Vec::with_capacity(n_queries.div_ceil(MLX_QUERY_CHUNK));
         for start in (0..n_queries).step_by(MLX_QUERY_CHUNK) {
@@ -1084,9 +1184,9 @@ impl CagraSearchMlx {
             let ent = upload_u32(&entries[start * n_entry..end * n_entry]);
             let qbase = Array::from_u32(&[start as u32], &[1]);
             let shape = [n_q as i32, k as i32];
-            let mut out = self.kernel.apply(
+            let mut out = kernel.apply(
                 &[
-                    &self.vectors,
+                    walk,
                     &self.norms,
                     &self.graph,
                     queries,
@@ -1096,6 +1196,7 @@ impl CagraSearchMlx {
                     rmed,
                     loff,
                     lids,
+                    &self.vectors,
                 ],
                 &[
                     OutputSpec {
@@ -1153,7 +1254,13 @@ impl CagraSearchMlx {
         } else {
             1
         };
+        let half = self
+            .vectors_half
+            .borrow()
+            .as_ref()
+            .map_or(0, |_| self.n * self.dim_padded * 2);
         let device = (self.n * self.dim_padded + norms) * size_of::<f32>()
+            + half
             + self.n * self.degree * size_of::<u32>();
         std::mem::size_of_val(self) + host + device
     }
@@ -1233,7 +1340,7 @@ mod tests {
                     .take(k)
                     .map(|j| j as u32)
                     .collect();
-                r.resize(k, SENTINEL);
+                r.resize(k, 0x7FFF_FFFF);
                 r
             })
             .collect()
@@ -1519,7 +1626,7 @@ mod tests {
         let queries = uniform(nq, dim, 8);
         let graph = brute_force_graph(&data, dim, deg, false);
         let s = CagraSearchMlx::new(&data, n, dim, Dist::SquaredEuclidean, graph, deg, 0).unwrap();
-        let params = CagraMlxSearchParams::new(Some(64), Some(192), Some(8), Some(3));
+        let params = CagraMlxSearchParams::new(Some(64), Some(192), Some(8), Some(3), None);
         let entries = s.default_entry_points(nq, 8, 3);
         let q = Array::from_f32(&queries, &[nq as i32, dim as i32]);
         let (idx, _) = s
@@ -1535,7 +1642,7 @@ mod tests {
         let data = uniform(n, dim, 5);
         let graph = brute_force_graph(&data, dim, deg, false);
         let s = CagraSearchMlx::new(&data, n, dim, Dist::SquaredEuclidean, graph, deg, 0).unwrap();
-        let params = CagraMlxSearchParams::new(Some(8), Some(24), None, None);
+        let params = CagraMlxSearchParams::new(Some(8), Some(24), None, None, None);
         let (idx, _) = s
             .search(&data[..dim * 3], 3, 12, Some(params), None, 1)
             .unwrap();
@@ -1615,8 +1722,8 @@ mod wgpu_tests {
         let truth = brute_force(queries, base, dim, k, cosine);
         // Default beam, then a narrow one that leaves recall off the ceiling.
         for (bw, iters, expand) in [(2 * k.max(16), 6 * k.max(16), 3), (16, 24, 1)] {
-            let gp = CagraGpuSearchParams::new(Some(bw), Some(iters), None, Some(expand));
-            let mp = CagraMlxSearchParams::new(Some(bw), Some(iters), None, Some(expand));
+            let gp = CagraGpuSearchParams::new(Some(bw), Some(iters), None, Some(expand), None);
+            let mp = CagraMlxSearchParams::new(Some(bw), Some(iters), None, Some(expand), None);
             let entries = index.query_entry_points(queries, nq, gp.get_n_entry());
             let (wgpu_idx, _) = index.query_batch_gpu(queries, nq, Some(gp), k, 42).unwrap();
             let (mlx_idx, _) = s

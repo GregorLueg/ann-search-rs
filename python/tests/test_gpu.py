@@ -24,7 +24,12 @@ pytestmark = pytest.mark.skipif(
 # getattr because a CPU-only build has no such attributes at all.
 GPU_INDICES = [
     getattr(ann, name, None)
-    for name in ("ExhaustiveGpuIndex", "IvfGpuIndex", "CagraGpuIndex")
+    for name in (
+        "ExhaustiveGpuIndex",
+        "IvfGpuIndex",
+        "CagraGpuIndex",
+        "PipnnGpuIndex",
+    )
 ]
 GPU_INDICES = [c for c in GPU_INDICES if c is not None]
 
@@ -34,6 +39,7 @@ FLOORS: dict[str, float] = {
     "ExhaustiveGpuIndex": 1.0,
     "IvfGpuIndex": 0.60,
     "CagraGpuIndex": 0.90,
+    "PipnnGpuIndex": 0.90,
 }
 
 
