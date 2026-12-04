@@ -16,6 +16,7 @@
 //! to `i16` with one scale; [`ZoomSqCodec::encode`] picks which.
 
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use thousands::*;
 
@@ -74,9 +75,14 @@ pub struct ZoomSqQuery<T> {
     q16: Vec<i16>,
     /// Data units per `q16` unit
     q16_scale: T,
-    /// `|q - mu_c|^2` per cell
-    g: Vec<T>,
+    /// `|q - mu_c|^2` per cell as `f64` bits, filled on first touch: a walk
+    /// reaches a small fraction of the cells. Atomic only because the trait
+    /// wants `Sync` queries; each query is scored on one thread.
+    g: Vec<AtomicU64>,
 }
+
+/// Unfilled slot in [`ZoomSqQuery::g`].
+const G_UNSET: u64 = u64::MAX;
 
 /////////////////
 // ZoomSqCodec //
@@ -315,10 +321,8 @@ where
 
     /// Prepare a vector already in the index's space.
     fn prepare(&self, q: Vec<T>) -> ZoomSqQuery<T> {
-        let g = self
-            .centroids
-            .chunks_exact(self.dim)
-            .map(|mu| T::euclidean_simd(&q, mu))
+        let g = (0..self.centroids.len() / self.dim)
+            .map(|_| AtomicU64::new(G_UNSET))
             .collect();
         let (q16, q16_scale) = if self.int_query {
             let max = q.iter().fold(T::zero(), |a, &x| a.max(x.abs()));
@@ -390,7 +394,16 @@ where
         } else {
             dot_f_i8(&query.q, code)
         };
-        query.g[c as usize] + self.factors[2 * id] - self.factors[2 * id + 1] * ip
+        let c = c as usize;
+        let bits = query.g[c].load(Ordering::Relaxed);
+        let g = if bits != G_UNSET {
+            T::from_f64(f64::from_bits(bits)).unwrap()
+        } else {
+            let v = T::euclidean_simd(&query.q, &self.centroids[c * self.dim..(c + 1) * self.dim]);
+            query.g[c].store(v.to_f64().unwrap().to_bits(), Ordering::Relaxed);
+            v
+        };
+        g + self.factors[2 * id] - self.factors[2 * id + 1] * ip
     }
 
     #[inline(always)]
