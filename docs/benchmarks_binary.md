@@ -39,6 +39,12 @@ For TurboQuantisation
 cargo run --example gridsearch_tq --release --features binary -- --dim 512 --n-samples 50000 --data embedding
 ```
 
+For SAQ, whose example also covers its graph index and so needs both flags:
+
+```bash
+cargo run --example gridsearch_saq --release --features binary,quantised -- --dim 512 --n-samples 50000 --data embedding
+```
+
 As with the other benchmarks: index build, query against a 10% subsample with
 noise added, and full self-kNN generation, plus the in-memory index size. These
 runs use `"correlated"`, `"lowrank"` and `"embedding"` at higher dimensionality
@@ -58,6 +64,7 @@ footing.
   - [Quantised graph](#quantised-graph-qg)
   - [HNSW-RaBitQ](#hnsw-rabitq)
 - [TurboQuant](#turboquant-ivf-and-exhaustive)
+- [SAQ](#saq-exhaustive-ivf-and-hnsw-saq)
 
 ### <u>Binary (IVF and exhaustive)</u>
 
@@ -4709,6 +4716,866 @@ IVF-TQ-b4-nl316 (self)                                 1_074.50     2_389.19    
 -----------------------------------------------------------------------------------------------------------------------------------------------------
 </code></pre>
 </details>
+
+### <u>SAQ (exhaustive, IVF and HNSW-SAQ)</u>
+
+[SAQ](https://arxiv.org/abs/2509.12086) (Li et al., SIGMOD 2026) rotates the
+data into its principal components, splits them into contiguous segments and
+gives each segment its own code width, planned by a dynamic programme over the
+per-dimension variance: more bits for the leading components, fewer or none
+for the tail. Each segment is randomly rotated and coded with CAQ, a uniform
+scalar grid whose codes are then nudged one level at a time to maximise the
+cosine between the vector and its reconstruction. The bit budget is an
+*average* per dimension, so `bits = 4` on a 512-dim vector is 256 bytes of
+codes however the plan splits them.
+
+All three indices run from one example:
+
+```bash
+cargo run --example gridsearch_saq --release --features binary,quantised -- --data embedding --n-samples 50000 --dim 512
+```
+
+- **Exhaustive-SAQ** codes every vector against the PCA mean and scans all of
+  them, block by block: a variance-only lower bound, then a one-bit fast-scan
+  estimate, then the full-width estimate, each stage dropping what cannot beat
+  the current `k`-th distance.
+- **IVF-SAQ** codes the residual to the nearest k-means centroid and runs the
+  same scan over the probed cells only.
+- **HNSW-SAQ** links an HNSW graph on exact distances and then drops the float
+  vectors, like HNSW-RaBitQ. Each vertex keeps its residual to one of `nlist`
+  k-means centroids as a single contiguous row of codes, so a graph step reads
+  one row.
+
+The exhaustive and IVF indices keep an optional `VecStore` for re-ranking;
+HNSW-SAQ answers from the codes alone. Euclidean and cosine only, no
+Manhattan.
+
+**Tunable parameters:**
+
+- *bits (b)*: Average bits per dimension, `(0, 13]`. The grid runs `2`, `4`
+  and `8`.
+- *rerank_factor (rf)*: Exhaustive and IVF only. Re-rank the best `rf * k`
+  estimates on exact distances from the `VecStore`; `rf0` is the estimate
+  alone.
+- *nlist (nl)* and *nprobe (np)*: IVF only. `nlist` is `sqrt(n)`; `nprobe`
+  runs `sqrt(nlist)`, `sqrt(2 * nlist)` and `5%` of `nlist`.
+- *m* and *ef_search (ef)*: HNSW-SAQ only, as for HNSW-RaBitQ. `m` runs `16`
+  and `32`, `ef_construction` is fixed at `200`, `ef_search` runs `k`, `2k`,
+  `4k` and `8k`. The codes are taken against `sqrt(n)` centroids.
+
+Self queries re-rank with `rf = 10` for the exhaustive and IVF indices and run
+at `ef_search = 4k` for HNSW-SAQ.
+
+#### Correlated data
+
+<details>
+<summary><b>Correlated data - 256 dimensions</b>:</summary>
+</br>
+<pre><code>
+ann-search-rs 0.14.0 (commit py-v0.7.2-32-g37a0158), run on 2026-12-04
+=====================================================================================================================================================
+Benchmark: 50k samples, 256D - SAQ (exhaustive, IVF and HNSW)
+=====================================================================================================================================================
+Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Exhaustive (query)                                        33.26       689.10       722.36       1.0000          1.0000            1.0000        48.83
+Exhaustive (self)                                         33.26     2_224.54     2_257.80       1.0000          1.0000            1.0000        48.83
+ExhaustiveSAQ-b2-rf0 (query)                             130.54       356.90       487.44       0.2548          1.4608            1.4085         4.41
+ExhaustiveSAQ-b2-rf10 (query)                            130.54       647.20       777.74       0.4535          1.2248            1.1382         4.41
+ExhaustiveSAQ-b2-rf20 (query)                            130.54       978.84     1_109.38       0.5332          1.1953            1.0711         4.41
+ExhaustiveSAQ-b2 (self)                                  130.54     2_111.95     2_242.48       0.4552          1.2142            1.1385         4.41
+ExhaustiveSAQ-b4-rf0 (query)                             126.88       436.08       562.97       0.3182          1.4495            1.4071         7.28
+ExhaustiveSAQ-b4-rf10 (query)                            126.88       834.58       961.46       0.4797          1.2245            1.1382         7.28
+ExhaustiveSAQ-b4-rf20 (query)                            126.88     1_206.31     1_333.19       0.5404          1.1951            1.0710         7.28
+ExhaustiveSAQ-b4 (self)                                  126.88     2_673.59     2_800.47       0.4810          1.2137            1.1385         7.28
+ExhaustiveSAQ-b8-rf0 (query)                             150.75       459.66       610.41       0.4161          1.4437            1.4061        13.38
+ExhaustiveSAQ-b8-rf10 (query)                            150.75       925.92     1_076.67       0.4804          1.2245            1.1382        13.38
+ExhaustiveSAQ-b8-rf20 (query)                            150.75     1_393.14     1_543.89       0.5404          1.1951            1.0710        13.38
+ExhaustiveSAQ-b8 (self)                                  150.75     3_074.72     3_225.47       0.4817          1.2137            1.1385        13.38
+IVF-SAQ-nl223-b2-np11-rf0 (query)                        260.00       166.45       426.45       0.5539          1.0368            1.0389         5.49
+IVF-SAQ-nl223-b2-np11-rf10 (query)                       260.00       290.69       550.69       0.9678          1.0009            1.0000         5.49
+IVF-SAQ-nl223-b2-np11-rf20 (query)                       260.00       508.19       768.19       0.9948          1.0002            1.0000         5.49
+IVF-SAQ-nl223-b2-np14-rf0 (query)                        260.00       224.19       484.19       0.5539          1.0368            1.0389         5.49
+IVF-SAQ-nl223-b2-np14-rf10 (query)                       260.00       271.55       531.55       0.9678          1.0009            1.0000         5.49
+IVF-SAQ-nl223-b2-np14-rf20 (query)                       260.00       358.14       618.14       0.9948          1.0002            1.0000         5.49
+IVF-SAQ-nl223-b2-np21-rf0 (query)                        260.00       386.76       646.76       0.5539          1.0368            1.0389         5.49
+IVF-SAQ-nl223-b2-np21-rf10 (query)                       260.00       308.54       568.54       0.9678          1.0009            1.0000         5.49
+IVF-SAQ-nl223-b2-np21-rf20 (query)                       260.00       369.68       629.68       0.9948          1.0002            1.0000         5.49
+IVF-SAQ-nl223-b2 (self)                                  260.00     1_036.86     1_296.86       0.9688          1.0009            1.0000         5.49
+IVF-SAQ-nl223-b4-np11-rf0 (query)                        271.35       151.74       423.09       0.6930          1.0163            1.0166         8.82
+IVF-SAQ-nl223-b4-np11-rf10 (query)                       271.35       502.15       773.50       0.9984          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np11-rf20 (query)                       271.35       418.16       689.51       1.0000          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np14-rf0 (query)                        271.35       148.38       419.73       0.6930          1.0163            1.0166         8.82
+IVF-SAQ-nl223-b4-np14-rf10 (query)                       271.35       311.34       582.69       0.9984          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np14-rf20 (query)                       271.35       509.68       781.03       1.0000          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np21-rf0 (query)                        271.35       200.32       471.66       0.6930          1.0163            1.0166         8.82
+IVF-SAQ-nl223-b4-np21-rf10 (query)                       271.35       304.39       575.73       0.9984          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np21-rf20 (query)                       271.35       393.25       664.60       1.0000          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4 (self)                                  271.35     1_115.29     1_386.64       0.9985          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b8-np11-rf0 (query)                        331.01       373.99       705.00       0.9797          1.0002            1.0000        14.92
+IVF-SAQ-nl223-b8-np11-rf10 (query)                       331.01       336.62       667.63       0.9999          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np11-rf20 (query)                       331.01       450.70       781.71       1.0000          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np14-rf0 (query)                        331.01       167.88       498.90       0.9797          1.0002            1.0000        14.92
+IVF-SAQ-nl223-b8-np14-rf10 (query)                       331.01       547.21       878.22       0.9999          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np14-rf20 (query)                       331.01       537.71       868.72       1.0000          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np21-rf0 (query)                        331.01       169.89       500.91       0.9797          1.0002            1.0000        14.92
+IVF-SAQ-nl223-b8-np21-rf10 (query)                       331.01       364.44       695.45       0.9999          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np21-rf20 (query)                       331.01       450.83       781.84       1.0000          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8 (self)                                  331.01     1_176.96     1_507.98       0.9999          1.0000            1.0000        14.92
+HnswSAQ-m16-b2-ef15 (query)                            1_152.37        59.86     1_212.24       0.5519          1.0476            1.0390        11.15
+HnswSAQ-m16-b2-ef30 (query)                            1_152.37        63.70     1_216.08       0.5528          1.0406            1.0389        11.15
+HnswSAQ-m16-b2-ef60 (query)                            1_152.37        83.63     1_236.01       0.5533          1.0384            1.0390        11.15
+HnswSAQ-m16-b2-ef120 (query)                           1_152.37       118.53     1_270.91       0.5537          1.0371            1.0389        11.15
+HnswSAQ-m16-b2 (self)                                  1_152.37     2_458.41     3_610.78       0.5562          1.0378            1.0386        11.15
+HnswSAQ-m16-b4-ef15 (query)                            1_123.21        75.69     1_198.90       0.6965          1.0342            1.0158        14.33
+HnswSAQ-m16-b4-ef30 (query)                            1_123.21        98.42     1_221.63       0.6957          1.0192            1.0161        14.33
+HnswSAQ-m16-b4-ef60 (query)                            1_123.21       133.81     1_257.02       0.6939          1.0175            1.0164        14.33
+HnswSAQ-m16-b4-ef120 (query)                           1_123.21       196.85     1_320.06       0.6930          1.0170            1.0166        14.33
+HnswSAQ-m16-b4 (self)                                  1_123.21     6_045.66     7_168.87       0.5699          1.0357            1.0365        14.33
+HnswSAQ-m16-b8-ef15 (query)                            1_219.81        83.73     1_303.54       0.9437          1.0228            1.0000        20.44
+HnswSAQ-m16-b8-ef30 (query)                            1_219.81       110.43     1_330.24       0.9705          1.0108            1.0000        20.44
+HnswSAQ-m16-b8-ef60 (query)                            1_219.81       151.32     1_371.13       0.9817          1.0012            1.0000        20.44
+HnswSAQ-m16-b8-ef120 (query)                           1_219.81       213.08     1_432.89       0.9841          1.0004            1.0000        20.44
+HnswSAQ-m16-b8 (self)                                  1_219.81     8_700.56     9_920.37       0.9768          1.0017            1.0000        20.44
+HnswSAQ-m32-b2-ef15 (query)                            1_152.92        56.23     1_209.14       0.5540          1.0474            1.0389        17.25
+HnswSAQ-m32-b2-ef30 (query)                            1_152.92        70.77     1_223.69       0.5528          1.0392            1.0390        17.25
+HnswSAQ-m32-b2-ef60 (query)                            1_152.92        96.73     1_249.65       0.5535          1.0371            1.0389        17.25
+HnswSAQ-m32-b2-ef120 (query)                           1_152.92       133.40     1_286.31       0.5537          1.0369            1.0389        17.25
+HnswSAQ-m32-b2 (self)                                  1_152.92     2_881.69     4_034.61       0.5564          1.0369            1.0386        17.25
+HnswSAQ-m32-b4-ef15 (query)                            1_197.24        88.22     1_285.46       0.6974          1.0250            1.0159        20.44
+HnswSAQ-m32-b4-ef30 (query)                            1_197.24       115.30     1_312.54       0.6948          1.0174            1.0163        20.44
+HnswSAQ-m32-b4-ef60 (query)                            1_197.24       156.36     1_353.60       0.6933          1.0167            1.0165        20.44
+HnswSAQ-m32-b4-ef120 (query)                           1_197.24       206.83     1_404.08       0.6931          1.0163            1.0166        20.44
+HnswSAQ-m32-b4 (self)                                  1_197.24     7_859.88     9_057.13       0.5684          1.0354            1.0368        20.44
+HnswSAQ-m32-b8-ef15 (query)                            1_157.25       109.92     1_267.16       0.9652          1.0036            1.0000        26.54
+HnswSAQ-m32-b8-ef30 (query)                            1_157.25       129.82     1_287.07       0.9794          1.0014            1.0000        26.54
+HnswSAQ-m32-b8-ef60 (query)                            1_157.25       176.71     1_333.95       0.9836          1.0004            1.0000        26.54
+HnswSAQ-m32-b8-ef120 (query)                           1_157.25       233.74     1_390.98       0.9847          1.0002            1.0000        26.54
+HnswSAQ-m32-b8 (self)                                  1_157.25    10_713.61    11_870.86       0.9788          1.0004            1.0000        26.54
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Correlated data - 512 dimensions</b>:</summary>
+</br>
+<pre><code>
+ann-search-rs 0.14.0 (commit py-v0.7.2-32-g37a0158), run on 2026-12-04
+=====================================================================================================================================================
+Benchmark: 50k samples, 512D - SAQ (exhaustive, IVF and HNSW)
+=====================================================================================================================================================
+Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Exhaustive (query)                                        68.55     1_403.21     1_471.76       1.0000          1.0000            1.0000        97.66
+Exhaustive (self)                                         68.55     4_572.29     4_640.84       1.0000          1.0000            1.0000        97.66
+ExhaustiveSAQ-b2-rf0 (query)                             320.23       464.08       784.30       0.2165          1.6192            1.3023         8.72
+ExhaustiveSAQ-b2-rf10 (query)                            320.23       866.57     1_186.80       0.3522          1.3369            1.1337         8.72
+ExhaustiveSAQ-b2-rf20 (query)                            320.23     1_239.03     1_559.25       0.4225          1.3122            1.1041         8.72
+ExhaustiveSAQ-b2 (self)                                  320.23     2_742.08     3_062.30       0.3510          1.3580            1.1343         8.72
+ExhaustiveSAQ-b4-rf0 (query)                             368.92       564.79       933.71       0.2673          1.6146            1.3020        14.57
+ExhaustiveSAQ-b4-rf10 (query)                            368.92     1_109.17     1_478.09       0.3575          1.3368            1.1337        14.57
+ExhaustiveSAQ-b4-rf20 (query)                            368.92     1_666.71     2_035.63       0.4233          1.3122            1.1041        14.57
+ExhaustiveSAQ-b4 (self)                                  368.92     3_603.43     3_972.35       0.3561          1.3579            1.1343        14.57
+ExhaustiveSAQ-b8-rf0 (query)                             403.16       507.63       910.78       0.2871          1.6150            1.3018        26.58
+ExhaustiveSAQ-b8-rf10 (query)                            403.16     1_108.32     1_511.47       0.3575          1.3368            1.1337        26.58
+ExhaustiveSAQ-b8-rf20 (query)                            403.16     1_680.64     2_083.79       0.4233          1.3123            1.1041        26.58
+ExhaustiveSAQ-b8 (self)                                  403.16     3_510.45     3_913.61       0.3560          1.3581            1.1343        26.58
+IVF-SAQ-nl223-b2-np11-rf0 (query)                        545.86       317.70       863.56       0.5371          1.0270            1.0291        10.71
+IVF-SAQ-nl223-b2-np11-rf10 (query)                       545.86       459.35     1_005.21       0.9574          1.0007            1.0000        10.71
+IVF-SAQ-nl223-b2-np11-rf20 (query)                       545.86       590.36     1_136.21       0.9923          1.0001            1.0000        10.71
+IVF-SAQ-nl223-b2-np14-rf0 (query)                        545.86       319.57       865.43       0.5371          1.0270            1.0291        10.71
+IVF-SAQ-nl223-b2-np14-rf10 (query)                       545.86       456.71     1_002.57       0.9574          1.0007            1.0000        10.71
+IVF-SAQ-nl223-b2-np14-rf20 (query)                       545.86       592.87     1_138.72       0.9923          1.0001            1.0000        10.71
+IVF-SAQ-nl223-b2-np21-rf0 (query)                        545.86       334.39       880.25       0.5371          1.0270            1.0291        10.71
+IVF-SAQ-nl223-b2-np21-rf10 (query)                       545.86       499.33     1_045.19       0.9574          1.0007            1.0000        10.71
+IVF-SAQ-nl223-b2-np21-rf20 (query)                       545.86       589.50     1_135.36       0.9923          1.0001            1.0000        10.71
+IVF-SAQ-nl223-b2 (self)                                  545.86     1_461.15     2_007.01       0.9576          1.0007            1.0000        10.71
+IVF-SAQ-nl223-b4-np11-rf0 (query)                        581.77       313.81       895.58       0.8460          1.0025            1.0023        17.08
+IVF-SAQ-nl223-b4-np11-rf10 (query)                       581.77       582.95     1_164.72       0.9999          1.0001            1.0000        17.08
+IVF-SAQ-nl223-b4-np11-rf20 (query)                       581.77       741.12     1_322.89       1.0000          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b4-np14-rf0 (query)                        581.77       330.20       911.97       0.8460          1.0025            1.0023        17.08
+IVF-SAQ-nl223-b4-np14-rf10 (query)                       581.77       575.88     1_157.66       0.9999          1.0001            1.0000        17.08
+IVF-SAQ-nl223-b4-np14-rf20 (query)                       581.77       751.28     1_333.05       1.0000          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b4-np21-rf0 (query)                        581.77       325.57       907.34       0.8460          1.0025            1.0023        17.08
+IVF-SAQ-nl223-b4-np21-rf10 (query)                       581.77       570.02     1_151.80       0.9999          1.0001            1.0000        17.08
+IVF-SAQ-nl223-b4-np21-rf20 (query)                       581.77       738.13     1_319.90       1.0000          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b4 (self)                                  581.77     1_789.79     2_371.57       0.9999          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b8-np11-rf0 (query)                        597.44       306.84       904.28       0.9814          1.0002            1.0000        28.70
+IVF-SAQ-nl223-b8-np11-rf10 (query)                       597.44       567.75     1_165.19       0.9998          1.0001            1.0000        28.70
+IVF-SAQ-nl223-b8-np11-rf20 (query)                       597.44       747.32     1_344.76       0.9999          1.0001            1.0000        28.70
+IVF-SAQ-nl223-b8-np14-rf0 (query)                        597.44       318.38       915.82       0.9814          1.0002            1.0000        28.70
+IVF-SAQ-nl223-b8-np14-rf10 (query)                       597.44       577.06     1_174.49       0.9998          1.0001            1.0000        28.70
+IVF-SAQ-nl223-b8-np14-rf20 (query)                       597.44       748.65     1_346.09       0.9999          1.0001            1.0000        28.70
+IVF-SAQ-nl223-b8-np21-rf0 (query)                        597.44       333.98       931.42       0.9814          1.0002            1.0000        28.70
+IVF-SAQ-nl223-b8-np21-rf10 (query)                       597.44       564.78     1_162.22       0.9998          1.0001            1.0000        28.70
+IVF-SAQ-nl223-b8-np21-rf20 (query)                       597.44       749.06     1_346.49       0.9999          1.0001            1.0000        28.70
+IVF-SAQ-nl223-b8 (self)                                  597.44     1_801.16     2_398.60       0.9998          1.0001            1.0000        28.70
+HnswSAQ-m16-b2-ef15 (query)                            2_131.36       121.45     2_252.81       0.5379          1.2941            1.0285        15.16
+HnswSAQ-m16-b2-ef30 (query)                            2_131.36       152.80     2_284.17       0.5372          1.2785            1.0290        15.16
+HnswSAQ-m16-b2-ef60 (query)                            2_131.36       176.34     2_307.71       0.5366          1.2721            1.0292        15.16
+HnswSAQ-m16-b2-ef120 (query)                           2_131.36       225.88     2_357.25       0.5368          1.0273            1.0292        15.16
+HnswSAQ-m16-b2 (self)                                  2_131.36     5_487.64     7_619.00       0.4873          1.2719            1.0376        15.16
+HnswSAQ-m16-b4-ef15 (query)                            2_250.89       165.98     2_416.87       0.7850        134.1958            1.0029        21.72
+HnswSAQ-m16-b4-ef30 (query)                            2_250.89       196.01     2_446.90       0.7990        134.0675            1.0025        21.72
+HnswSAQ-m16-b4-ef60 (query)                            2_250.89       248.46     2_499.35       0.8038        134.0337            1.0024        21.72
+HnswSAQ-m16-b4-ef120 (query)                           2_250.89       329.53     2_580.42       0.8319         48.2115            1.0023        21.72
+HnswSAQ-m16-b4 (self)                                  2_250.89    12_536.79    14_787.68       0.7483        130.6747            1.0051        21.72
+HnswSAQ-m16-b8-ef15 (query)                            2_278.02       191.93     2_469.95       0.9314          1.0903            1.0000        34.11
+HnswSAQ-m16-b8-ef30 (query)                            2_278.02       229.63     2_507.65       0.9681          1.0524            1.0000        34.11
+HnswSAQ-m16-b8-ef60 (query)                            2_278.02       286.27     2_564.29       0.9843          1.0383            1.0000        34.11
+HnswSAQ-m16-b8-ef120 (query)                           2_278.02       376.63     2_654.65       0.9889          1.0004            1.0000        34.11
+HnswSAQ-m16-b8 (self)                                  2_278.02    18_554.45    20_832.47       0.9813          1.0545            1.0000        34.11
+HnswSAQ-m32-b2-ef15 (query)                            2_220.20       136.02     2_356.22       0.5399          1.1772            1.0285        21.27
+HnswSAQ-m32-b2-ef30 (query)                            2_220.20       159.73     2_379.93       0.5377          1.0280            1.0290        21.27
+HnswSAQ-m32-b2-ef60 (query)                            2_220.20       197.81     2_418.01       0.5369          1.0271            1.0291        21.27
+HnswSAQ-m32-b2-ef120 (query)                           2_220.20       251.23     2_471.42       0.5369          1.0271            1.0291        21.27
+HnswSAQ-m32-b2 (self)                                  2_220.20     6_867.16     9_087.35       0.4873          1.0348            1.0377        21.27
+HnswSAQ-m32-b4-ef15 (query)                            2_325.62       196.09     2_521.71       0.8385          1.0122            1.0024        27.82
+HnswSAQ-m32-b4-ef30 (query)                            2_325.62       235.40     2_561.01       0.8444          1.0035            1.0023        27.82
+HnswSAQ-m32-b4-ef60 (query)                            2_325.62       289.94     2_615.56       0.8462          1.0026            1.0023        27.82
+HnswSAQ-m32-b4-ef120 (query)                           2_325.62       370.17     2_695.78       0.8466          1.0025            1.0023        27.82
+HnswSAQ-m32-b4 (self)                                  2_325.62    15_656.59    17_982.21       0.7859          1.0052            1.0049        27.82
+HnswSAQ-m32-b8-ef15 (query)                            2_360.19       220.68     2_580.87       0.9644          1.0099            1.0000        40.21
+HnswSAQ-m32-b8-ef30 (query)                            2_360.19       265.51     2_625.70       0.9824          1.0013            1.0000        40.21
+HnswSAQ-m32-b8-ef60 (query)                            2_360.19       326.49     2_686.69       0.9885          1.0002            1.0000        40.21
+HnswSAQ-m32-b8-ef120 (query)                           2_360.19       419.38     2_779.57       0.9900          1.0001            1.0000        40.21
+HnswSAQ-m32-b8 (self)                                  2_360.19    23_111.10    25_471.29       0.9851          1.0003            1.0000        40.21
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Correlated data - 768 dimensions</b>:</summary>
+</br>
+<pre><code>
+ann-search-rs 0.14.0 (commit py-v0.7.2-32-g37a0158), run on 2026-12-04
+=====================================================================================================================================================
+Benchmark: 50k samples, 768D - SAQ (exhaustive, IVF and HNSW)
+=====================================================================================================================================================
+Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Exhaustive (query)                                       100.56     1_955.79     2_056.34       1.0000          1.0000            1.0000       146.48
+Exhaustive (self)                                        100.56     6_655.50     6_756.06       1.0000          1.0000            1.0000       146.48
+ExhaustiveSAQ-b2-rf0 (query)                             755.73       609.38     1_365.11       0.2006          1.3059            1.2661        14.15
+ExhaustiveSAQ-b2-rf10 (query)                            755.73     1_090.27     1_846.00       0.3021          1.1668            1.1248        14.15
+ExhaustiveSAQ-b2-rf20 (query)                            755.73     1_588.23     2_343.96       0.3789          1.1451            1.1021        14.15
+ExhaustiveSAQ-b2 (self)                                  755.73     3_433.51     4_189.24       0.2999          1.1662            1.1253        14.15
+ExhaustiveSAQ-b4-rf0 (query)                             885.61       610.30     1_495.91       0.2242          1.3047            1.2658        22.86
+ExhaustiveSAQ-b4-rf10 (query)                            885.61     1_223.03     2_108.64       0.3028          1.1668            1.1248        22.86
+ExhaustiveSAQ-b4-rf20 (query)                            885.61     1_823.28     2_708.89       0.3789          1.1451            1.1021        22.86
+ExhaustiveSAQ-b4 (self)                                  885.61     3_888.05     4_773.66       0.3006          1.1662            1.1253        22.86
+ExhaustiveSAQ-b8-rf0 (query)                             829.86       608.89     1_438.75       0.2327          1.3046            1.2658        39.64
+ExhaustiveSAQ-b8-rf10 (query)                            829.86     1_308.02     2_137.88       0.3028          1.1668            1.1248        39.64
+ExhaustiveSAQ-b8-rf20 (query)                            829.86     2_047.79     2_877.65       0.3789          1.1451            1.1021        39.64
+ExhaustiveSAQ-b8 (self)                                  829.86     4_165.87     4_995.73       0.3006          1.1662            1.1253        39.64
+IVF-SAQ-nl223-b2-np11-rf0 (query)                      1_028.83       474.57     1_503.39       0.6248          1.0135            1.0141        16.81
+IVF-SAQ-nl223-b2-np11-rf10 (query)                     1_028.83       719.82     1_748.65       0.9897          1.0003            1.0000        16.81
+IVF-SAQ-nl223-b2-np11-rf20 (query)                     1_028.83       881.75     1_910.57       0.9991          1.0002            1.0000        16.81
+IVF-SAQ-nl223-b2-np14-rf0 (query)                      1_028.83       470.15     1_498.97       0.6248          1.0135            1.0141        16.81
+IVF-SAQ-nl223-b2-np14-rf10 (query)                     1_028.83       700.80     1_729.63       0.9897          1.0003            1.0000        16.81
+IVF-SAQ-nl223-b2-np14-rf20 (query)                     1_028.83       877.58     1_906.41       0.9991          1.0002            1.0000        16.81
+IVF-SAQ-nl223-b2-np21-rf0 (query)                      1_028.83       477.96     1_506.79       0.6248          1.0135            1.0141        16.81
+IVF-SAQ-nl223-b2-np21-rf10 (query)                     1_028.83       723.43     1_752.25       0.9897          1.0003            1.0000        16.81
+IVF-SAQ-nl223-b2-np21-rf20 (query)                     1_028.83       893.12     1_921.95       0.9991          1.0002            1.0000        16.81
+IVF-SAQ-nl223-b2 (self)                                1_028.83     2_311.52     3_340.34       0.9899          1.0003            1.0000        16.81
+IVF-SAQ-nl223-b4-np11-rf0 (query)                      1_228.55       473.39     1_701.94       0.8846          1.0013            1.0009        25.54
+IVF-SAQ-nl223-b4-np11-rf10 (query)                     1_228.55       758.73     1_987.28       0.9995          1.0002            1.0000        25.54
+IVF-SAQ-nl223-b4-np11-rf20 (query)                     1_228.55       996.34     2_224.89       0.9998          1.0002            1.0000        25.54
+IVF-SAQ-nl223-b4-np14-rf0 (query)                      1_228.55       468.26     1_696.81       0.8846          1.0013            1.0009        25.54
+IVF-SAQ-nl223-b4-np14-rf10 (query)                     1_228.55       760.77     1_989.32       0.9995          1.0002            1.0000        25.54
+IVF-SAQ-nl223-b4-np14-rf20 (query)                     1_228.55       984.75     2_213.30       0.9998          1.0002            1.0000        25.54
+IVF-SAQ-nl223-b4-np21-rf0 (query)                      1_228.55       475.75     1_704.30       0.8846          1.0013            1.0009        25.54
+IVF-SAQ-nl223-b4-np21-rf10 (query)                     1_228.55       775.12     2_003.67       0.9995          1.0002            1.0000        25.54
+IVF-SAQ-nl223-b4-np21-rf20 (query)                     1_228.55       982.56     2_211.11       0.9998          1.0002            1.0000        25.54
+IVF-SAQ-nl223-b4 (self)                                1_228.55     2_460.15     3_688.71       0.9995          1.0002            1.0000        25.54
+IVF-SAQ-nl223-b8-np11-rf0 (query)                      1_127.99       487.41     1_615.40       0.9778          1.0004            1.0000        42.32
+IVF-SAQ-nl223-b8-np11-rf10 (query)                     1_127.99       825.31     1_953.30       0.9995          1.0002            1.0000        42.32
+IVF-SAQ-nl223-b8-np11-rf20 (query)                     1_127.99     1_056.64     2_184.63       0.9998          1.0002            1.0000        42.32
+IVF-SAQ-nl223-b8-np14-rf0 (query)                      1_127.99       506.76     1_634.75       0.9778          1.0004            1.0000        42.32
+IVF-SAQ-nl223-b8-np14-rf10 (query)                     1_127.99       836.15     1_964.14       0.9995          1.0002            1.0000        42.32
+IVF-SAQ-nl223-b8-np14-rf20 (query)                     1_127.99     1_071.09     2_199.08       0.9998          1.0002            1.0000        42.32
+IVF-SAQ-nl223-b8-np21-rf0 (query)                      1_127.99       488.34     1_616.33       0.9778          1.0004            1.0000        42.32
+IVF-SAQ-nl223-b8-np21-rf10 (query)                     1_127.99       827.88     1_955.88       0.9995          1.0002            1.0000        42.32
+IVF-SAQ-nl223-b8-np21-rf20 (query)                     1_127.99     1_072.04     2_200.03       0.9998          1.0002            1.0000        42.32
+IVF-SAQ-nl223-b8 (self)                                1_127.99     2_676.73     3_804.72       0.9995          1.0002            1.0000        42.32
+HnswSAQ-m16-b2-ef15 (query)                            3_432.27       302.48     3_734.75       0.6312          1.0364            1.0132        21.68
+HnswSAQ-m16-b2-ef30 (query)                            3_432.27       339.58     3_771.85       0.6292          1.0270            1.0135        21.68
+HnswSAQ-m16-b2-ef60 (query)                            3_432.27       410.62     3_842.89       0.6261          1.0169            1.0139        21.68
+HnswSAQ-m16-b2-ef120 (query)                           3_432.27       489.61     3_921.88       0.6250          1.0137            1.0140        21.68
+HnswSAQ-m16-b2 (self)                                  3_432.27    14_457.93    17_890.20       0.5044          1.0299            1.0274        21.68
+HnswSAQ-m16-b4-ef15 (query)                            3_483.88       335.51     3_819.39       0.8569          1.0463            1.0013        30.85
+HnswSAQ-m16-b4-ef30 (query)                            3_483.88       384.87     3_868.75       0.8778          1.0085            1.0010        30.85
+HnswSAQ-m16-b4-ef60 (query)                            3_483.88       443.42     3_927.30       0.8858          1.0021            1.0009        30.85
+HnswSAQ-m16-b4-ef120 (query)                           3_483.88       536.93     4_020.81       0.8882          1.0012            1.0008        30.85
+HnswSAQ-m16-b4 (self)                                  3_483.88    20_435.68    23_919.55       0.8448          1.0027            1.0018        30.85
+HnswSAQ-m16-b8-ef15 (query)                            3_598.72       361.65     3_960.37       0.9254          1.1787            1.0001        47.63
+HnswSAQ-m16-b8-ef30 (query)                            3_598.72       396.72     3_995.44       0.9654          1.0071            1.0000        47.63
+HnswSAQ-m16-b8-ef60 (query)                            3_598.72       480.25     4_078.97       0.9834          1.0013            1.0000        47.63
+HnswSAQ-m16-b8-ef120 (query)                           3_598.72       589.47     4_188.19       0.9881          1.0002            1.0000        47.63
+HnswSAQ-m16-b8 (self)                                  3_598.72    27_848.19    31_446.91       0.9794          1.0018            1.0000        47.63
+HnswSAQ-m32-b2-ef15 (query)                            3_439.95       340.84     3_780.79       0.6314          1.1155            1.0132        27.79
+HnswSAQ-m32-b2-ef30 (query)                            3_439.95       386.93     3_826.88       0.6288          1.0171            1.0137        27.79
+HnswSAQ-m32-b2-ef60 (query)                            3_439.95       457.72     3_897.67       0.6257          1.0135            1.0140        27.79
+HnswSAQ-m32-b2-ef120 (query)                           3_439.95       552.10     3_992.06       0.6248          1.0134            1.0140        27.79
+HnswSAQ-m32-b2 (self)                                  3_439.95    19_336.02    22_775.97       0.5027          1.0259            1.0277        27.79
+HnswSAQ-m32-b4-ef15 (query)                            3_544.26       362.45     3_906.71       0.8751          1.0108            1.0010        36.95
+HnswSAQ-m32-b4-ef30 (query)                            3_544.26       415.79     3_960.05       0.8843          1.0051            1.0009        36.95
+HnswSAQ-m32-b4-ef60 (query)                            3_544.26       484.93     4_029.19       0.8879          1.0018            1.0008        36.95
+HnswSAQ-m32-b4-ef120 (query)                           3_544.26       609.48     4_153.74       0.8886          1.0011            1.0008        36.95
+HnswSAQ-m32-b4 (self)                                  3_544.26    27_272.55    30_816.81       0.8463          1.0025            1.0018        36.95
+HnswSAQ-m32-b8-ef15 (query)                            3_523.90       402.83     3_926.73       0.9616          1.0141            1.0000        53.74
+HnswSAQ-m32-b8-ef30 (query)                            3_523.90       454.37     3_978.27       0.9809          1.0008            1.0000        53.74
+HnswSAQ-m32-b8-ef60 (query)                            3_523.90       541.93     4_065.83       0.9878          1.0001            1.0000        53.74
+HnswSAQ-m32-b8-ef120 (query)                           3_523.90       642.27     4_166.17       0.9890          1.0001            1.0000        53.74
+HnswSAQ-m32-b8 (self)                                  3_523.90    35_153.42    38_677.32       0.9835          1.0004            1.0000        53.74
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+</code></pre>
+</details>
+
+#### Lowrank data
+
+<details>
+<summary><b>Lowrank data - 256 dimensions</b>:</summary>
+</br>
+<pre><code>
+ann-search-rs 0.14.0 (commit py-v0.7.2-32-g37a0158), run on 2026-12-04
+=====================================================================================================================================================
+Benchmark: 50k samples, 256D - SAQ (exhaustive, IVF and HNSW)
+=====================================================================================================================================================
+Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Exhaustive (query)                                        33.23       735.28       768.51       1.0000          1.0000            1.0000        48.83
+Exhaustive (self)                                         33.23     2_324.95     2_358.18       1.0000          1.0000            1.0000        48.83
+ExhaustiveSAQ-b2-rf0 (query)                             114.14       763.76       877.90       0.8572          1.0068            1.0056         4.41
+ExhaustiveSAQ-b2-rf10 (query)                            114.14       984.14     1_098.29       1.0000          1.0000            1.0000         4.41
+ExhaustiveSAQ-b2-rf20 (query)                            114.14     1_203.41     1_317.56       1.0000          1.0000            1.0000         4.41
+ExhaustiveSAQ-b2 (self)                                  114.14     3_314.86     3_429.01       1.0000          1.0000            1.0000         4.41
+ExhaustiveSAQ-b4-rf0 (query)                             109.30       845.53       954.82       0.9818          1.0001            1.0000         6.32
+ExhaustiveSAQ-b4-rf10 (query)                            109.30     1_140.67     1_249.97       1.0000          1.0000            1.0000         6.32
+ExhaustiveSAQ-b4-rf20 (query)                            109.30     1_368.23     1_477.52       1.0000          1.0000            1.0000         6.32
+ExhaustiveSAQ-b4 (self)                                  109.30     3_627.87     3_737.17       1.0000          1.0000            1.0000         6.32
+ExhaustiveSAQ-b8-rf0 (query)                             132.84     1_097.82     1_230.66       0.9937          1.0000            1.0000        11.09
+ExhaustiveSAQ-b8-rf10 (query)                            132.84     1_463.96     1_596.80       1.0000          1.0000            1.0000        11.09
+ExhaustiveSAQ-b8-rf20 (query)                            132.84     1_778.81     1_911.64       1.0000          1.0000            1.0000        11.09
+ExhaustiveSAQ-b8 (self)                                  132.84     4_839.51     4_972.35       1.0000          1.0000            1.0000        11.09
+IVF-SAQ-nl223-b2-np11-rf0 (query)                        224.84       111.59       336.43       0.9789          1.0002            1.0000         5.49
+IVF-SAQ-nl223-b2-np11-rf10 (query)                       224.84       238.28       463.12       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np11-rf20 (query)                       224.84       331.85       556.69       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np14-rf0 (query)                        224.84       112.63       337.47       0.9789          1.0002            1.0000         5.49
+IVF-SAQ-nl223-b2-np14-rf10 (query)                       224.84       244.28       469.12       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np14-rf20 (query)                       224.84       335.28       560.11       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np21-rf0 (query)                        224.84       116.77       341.61       0.9789          1.0002            1.0000         5.49
+IVF-SAQ-nl223-b2-np21-rf10 (query)                       224.84       249.80       474.64       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np21-rf20 (query)                       224.84       348.20       573.04       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2 (self)                                  224.84       777.72     1_002.56       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b4-np11-rf0 (query)                        222.72       111.08       333.80       0.9797          1.0002            1.0000         7.40
+IVF-SAQ-nl223-b4-np11-rf10 (query)                       222.72       246.10       468.82       1.0000          1.0000            1.0000         7.40
+IVF-SAQ-nl223-b4-np11-rf20 (query)                       222.72       365.99       588.71       1.0000          1.0000            1.0000         7.40
+IVF-SAQ-nl223-b4-np14-rf0 (query)                        222.72       113.39       336.11       0.9797          1.0002            1.0000         7.40
+IVF-SAQ-nl223-b4-np14-rf10 (query)                       222.72       269.95       492.67       1.0000          1.0000            1.0000         7.40
+IVF-SAQ-nl223-b4-np14-rf20 (query)                       222.72       369.44       592.17       1.0000          1.0000            1.0000         7.40
+IVF-SAQ-nl223-b4-np21-rf0 (query)                        222.72       125.09       347.81       0.9797          1.0002            1.0000         7.40
+IVF-SAQ-nl223-b4-np21-rf10 (query)                       222.72       254.53       477.25       1.0000          1.0000            1.0000         7.40
+IVF-SAQ-nl223-b4-np21-rf20 (query)                       222.72       364.14       586.86       1.0000          1.0000            1.0000         7.40
+IVF-SAQ-nl223-b4 (self)                                  222.72       836.87     1_059.59       1.0000          1.0000            1.0000         7.40
+IVF-SAQ-nl223-b8-np11-rf0 (query)                        526.96       146.41       673.37       0.9933          1.0002            1.0000        12.63
+IVF-SAQ-nl223-b8-np11-rf10 (query)                       526.96       320.88       847.84       1.0000          1.0000            1.0000        12.63
+IVF-SAQ-nl223-b8-np11-rf20 (query)                       526.96       423.95       950.90       1.0000          1.0000            1.0000        12.63
+IVF-SAQ-nl223-b8-np14-rf0 (query)                        526.96       154.04       681.00       0.9933          1.0002            1.0000        12.63
+IVF-SAQ-nl223-b8-np14-rf10 (query)                       526.96       399.88       926.83       1.0000          1.0000            1.0000        12.63
+IVF-SAQ-nl223-b8-np14-rf20 (query)                       526.96       428.11       955.07       1.0000          1.0000            1.0000        12.63
+IVF-SAQ-nl223-b8-np21-rf0 (query)                        526.96       142.83       669.78       0.9933          1.0002            1.0000        12.63
+IVF-SAQ-nl223-b8-np21-rf10 (query)                       526.96       308.99       835.95       1.0000          1.0000            1.0000        12.63
+IVF-SAQ-nl223-b8-np21-rf20 (query)                       526.96       439.47       966.42       1.0000          1.0000            1.0000        12.63
+IVF-SAQ-nl223-b8 (self)                                  526.96     1_010.59     1_537.55       1.0000          1.0000            1.0000        12.63
+HnswSAQ-m16-b2-ef15 (query)                            1_155.53        51.46     1_206.99       0.9434          1.0040            1.0002        11.15
+HnswSAQ-m16-b2-ef30 (query)                            1_155.53        67.54     1_223.07       0.9722          1.0007            1.0000        11.15
+HnswSAQ-m16-b2-ef60 (query)                            1_155.53        97.60     1_253.13       0.9803          1.0002            1.0000        11.15
+HnswSAQ-m16-b2-ef120 (query)                           1_155.53       131.25     1_286.78       0.9815          1.0001            1.0000        11.15
+HnswSAQ-m16-b2 (self)                                  1_155.53     2_766.46     3_921.98       0.9908          1.0001            1.0000        11.15
+HnswSAQ-m16-b4-ef15 (query)                            1_130.03        57.26     1_187.28       0.9458          1.0024            1.0002        13.05
+HnswSAQ-m16-b4-ef30 (query)                            1_130.03        73.75     1_203.78       0.9734          1.0006            1.0000        13.05
+HnswSAQ-m16-b4-ef60 (query)                            1_130.03       106.68     1_236.71       0.9813          1.0002            1.0000        13.05
+HnswSAQ-m16-b4-ef120 (query)                           1_130.03       150.69     1_280.71       0.9824          1.0001            1.0000        13.05
+HnswSAQ-m16-b4 (self)                                  1_130.03     3_907.67     5_037.70       0.9948          1.0001            1.0000        13.05
+HnswSAQ-m16-b8-ef15 (query)                            1_156.99        77.68     1_234.67       0.9527          1.0024            1.0000        18.15
+HnswSAQ-m16-b8-ef30 (query)                            1_156.99       102.26     1_259.25       0.9860          1.0006            1.0000        18.15
+HnswSAQ-m16-b8-ef60 (query)                            1_156.99       149.48     1_306.47       0.9961          1.0001            1.0000        18.15
+HnswSAQ-m16-b8-ef120 (query)                           1_156.99       205.20     1_362.19       0.9976          1.0001            1.0000        18.15
+HnswSAQ-m16-b8 (self)                                  1_156.99     9_471.30    10_628.29       0.9977          1.0001            1.0000        18.15
+HnswSAQ-m32-b2-ef15 (query)                            1_161.82        55.42     1_217.25       0.9617          1.0012            1.0000        17.25
+HnswSAQ-m32-b2-ef30 (query)                            1_161.82        74.44     1_236.26       0.9781          1.0003            1.0000        17.25
+HnswSAQ-m32-b2-ef60 (query)                            1_161.82       100.82     1_262.64       0.9812          1.0001            1.0000        17.25
+HnswSAQ-m32-b2-ef120 (query)                           1_161.82       142.89     1_304.72       0.9816          1.0001            1.0000        17.25
+HnswSAQ-m32-b2 (self)                                  1_161.82     3_442.70     4_604.52       0.9916          1.0000            1.0000        17.25
+HnswSAQ-m32-b4-ef15 (query)                            1_155.49        63.63     1_219.12       0.9631          1.0012            1.0000        19.16
+HnswSAQ-m32-b4-ef30 (query)                            1_155.49        84.23     1_239.72       0.9787          1.0003            1.0000        19.16
+HnswSAQ-m32-b4-ef60 (query)                            1_155.49       116.76     1_272.25       0.9821          1.0001            1.0000        19.16
+HnswSAQ-m32-b4-ef120 (query)                           1_155.49       163.79     1_319.28       0.9825          1.0001            1.0000        19.16
+HnswSAQ-m32-b4 (self)                                  1_155.49     4_452.13     5_607.63       0.9957          1.0000            1.0000        19.16
+HnswSAQ-m32-b8-ef15 (query)                            1_222.78        89.69     1_312.47       0.9745          1.0012            1.0000        24.25
+HnswSAQ-m32-b8-ef30 (query)                            1_222.78       119.58     1_342.36       0.9931          1.0002            1.0000        24.25
+HnswSAQ-m32-b8-ef60 (query)                            1_222.78       163.21     1_386.00       0.9973          1.0000            1.0000        24.25
+HnswSAQ-m32-b8-ef120 (query)                           1_222.78       221.06     1_443.84       0.9978          1.0000            1.0000        24.25
+HnswSAQ-m32-b8 (self)                                  1_222.78    10_835.68    12_058.46       0.9989          1.0000            1.0000        24.25
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Lowrank data - 512 dimensions</b>:</summary>
+</br>
+<pre><code>
+ann-search-rs 0.14.0 (commit py-v0.7.2-32-g37a0158), run on 2026-12-04
+=====================================================================================================================================================
+Benchmark: 50k samples, 512D - SAQ (exhaustive, IVF and HNSW)
+=====================================================================================================================================================
+Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Exhaustive (query)                                        68.83     1_361.95     1_430.77       1.0000          1.0000            1.0000        97.66
+Exhaustive (self)                                         68.83     4_549.09     4_617.92       1.0000          1.0000            1.0000        97.66
+ExhaustiveSAQ-b2-rf0 (query)                             358.69       876.99     1_235.69       0.9801          1.0001            1.0000         7.70
+ExhaustiveSAQ-b2-rf10 (query)                            358.69     1_187.07     1_545.77       1.0000          1.0000            1.0000         7.70
+ExhaustiveSAQ-b2-rf20 (query)                            358.69     1_466.31     1_825.01       1.0000          1.0000            1.0000         7.70
+ExhaustiveSAQ-b2 (self)                                  358.69     3_869.23     4_227.93       1.0000          1.0000            1.0000         7.70
+ExhaustiveSAQ-b4-rf0 (query)                             383.32     1_214.53     1_597.85       0.9836          1.0000            1.0000        10.56
+ExhaustiveSAQ-b4-rf10 (query)                            383.32     1_616.20     1_999.52       1.0000          1.0000            1.0000        10.56
+ExhaustiveSAQ-b4-rf20 (query)                            383.32     1_980.17     2_363.49       1.0000          1.0000            1.0000        10.56
+ExhaustiveSAQ-b4 (self)                                  383.32     5_342.16     5_725.47       1.0000          1.0000            1.0000        10.56
+ExhaustiveSAQ-b8-rf0 (query)                             437.43     1_238.27     1_675.70       0.9887          1.0000            1.0000        15.90
+ExhaustiveSAQ-b8-rf10 (query)                            437.43     1_805.46     2_242.90       1.0000          1.0000            1.0000        15.90
+ExhaustiveSAQ-b8-rf20 (query)                            437.43     2_248.40     2_685.83       1.0000          1.0000            1.0000        15.90
+ExhaustiveSAQ-b8 (self)                                  437.43     5_977.56     6_414.99       1.0000          1.0000            1.0000        15.90
+IVF-SAQ-nl223-b2-np11-rf0 (query)                        575.08       230.53       805.61       0.9725          1.0005            1.0000         9.24
+IVF-SAQ-nl223-b2-np11-rf10 (query)                       575.08       388.18       963.26       0.9997          1.0000            1.0000         9.24
+IVF-SAQ-nl223-b2-np11-rf20 (query)                       575.08       524.74     1_099.82       0.9999          1.0000            1.0000         9.24
+IVF-SAQ-nl223-b2-np14-rf0 (query)                        575.08       233.63       808.71       0.9725          1.0005            1.0000         9.24
+IVF-SAQ-nl223-b2-np14-rf10 (query)                       575.08       384.17       959.25       0.9997          1.0000            1.0000         9.24
+IVF-SAQ-nl223-b2-np14-rf20 (query)                       575.08       517.04     1_092.12       0.9999          1.0000            1.0000         9.24
+IVF-SAQ-nl223-b2-np21-rf0 (query)                        575.08       228.37       803.45       0.9725          1.0005            1.0000         9.24
+IVF-SAQ-nl223-b2-np21-rf10 (query)                       575.08       401.08       976.15       0.9997          1.0000            1.0000         9.24
+IVF-SAQ-nl223-b2-np21-rf20 (query)                       575.08       531.72     1_106.80       0.9999          1.0000            1.0000         9.24
+IVF-SAQ-nl223-b2 (self)                                  575.08     1_281.51     1_856.58       0.9995          1.0000            1.0000         9.24
+IVF-SAQ-nl223-b4-np11-rf0 (query)                        582.90       251.64       834.53       0.9746          1.0005            1.0000        12.67
+IVF-SAQ-nl223-b4-np11-rf10 (query)                       582.90       447.70     1_030.59       0.9996          1.0000            1.0000        12.67
+IVF-SAQ-nl223-b4-np11-rf20 (query)                       582.90       599.63     1_182.53       0.9999          1.0000            1.0000        12.67
+IVF-SAQ-nl223-b4-np14-rf0 (query)                        582.90       262.99       845.88       0.9746          1.0005            1.0000        12.67
+IVF-SAQ-nl223-b4-np14-rf10 (query)                       582.90       452.14     1_035.03       0.9996          1.0000            1.0000        12.67
+IVF-SAQ-nl223-b4-np14-rf20 (query)                       582.90       604.62     1_187.52       0.9999          1.0000            1.0000        12.67
+IVF-SAQ-nl223-b4-np21-rf0 (query)                        582.90       261.29       844.19       0.9746          1.0005            1.0000        12.67
+IVF-SAQ-nl223-b4-np21-rf10 (query)                       582.90       458.85     1_041.75       0.9996          1.0000            1.0000        12.67
+IVF-SAQ-nl223-b4-np21-rf20 (query)                       582.90       608.57     1_191.47       0.9999          1.0000            1.0000        12.67
+IVF-SAQ-nl223-b4 (self)                                  582.90     1_451.10     2_034.00       0.9995          1.0000            1.0000        12.67
+IVF-SAQ-nl223-b8-np11-rf0 (query)                        689.41       263.71       953.13       0.9821          1.0005            1.0000        18.01
+IVF-SAQ-nl223-b8-np11-rf10 (query)                       689.41       503.51     1_192.93       0.9996          1.0000            1.0000        18.01
+IVF-SAQ-nl223-b8-np11-rf20 (query)                       689.41       689.18     1_378.60       0.9999          1.0000            1.0000        18.01
+IVF-SAQ-nl223-b8-np14-rf0 (query)                        689.41       272.67       962.08       0.9821          1.0005            1.0000        18.01
+IVF-SAQ-nl223-b8-np14-rf10 (query)                       689.41       500.41     1_189.83       0.9996          1.0000            1.0000        18.01
+IVF-SAQ-nl223-b8-np14-rf20 (query)                       689.41       677.35     1_366.76       0.9999          1.0000            1.0000        18.01
+IVF-SAQ-nl223-b8-np21-rf0 (query)                        689.41       262.69       952.11       0.9821          1.0005            1.0000        18.01
+IVF-SAQ-nl223-b8-np21-rf10 (query)                       689.41       508.70     1_198.11       0.9996          1.0000            1.0000        18.01
+IVF-SAQ-nl223-b8-np21-rf20 (query)                       689.41       691.87     1_381.28       0.9999          1.0000            1.0000        18.01
+IVF-SAQ-nl223-b8 (self)                                  689.41     1_620.04     2_309.45       0.9995          1.0000            1.0000        18.01
+HnswSAQ-m16-b2-ef15 (query)                            2_237.95       109.56     2_347.51       0.9235          1.0033            1.0007        14.02
+HnswSAQ-m16-b2-ef30 (query)                            2_237.95       125.02     2_362.96       0.9649          1.0010            1.0000        14.02
+HnswSAQ-m16-b2-ef60 (query)                            2_237.95       157.89     2_395.84       0.9796          1.0004            1.0000        14.02
+HnswSAQ-m16-b2-ef120 (query)                           2_237.95       219.81     2_457.76       0.9825          1.0002            1.0000        14.02
+HnswSAQ-m16-b2 (self)                                  2_237.95     4_089.35     6_327.29       0.9924          1.0003            1.0000        14.02
+HnswSAQ-m16-b4-ef15 (query)                            2_381.13       181.42     2_562.55       0.9243          1.0038            1.0006        18.09
+HnswSAQ-m16-b4-ef30 (query)                            2_381.13       216.26     2_597.39       0.9671          1.0011            1.0000        18.09
+HnswSAQ-m16-b4-ef60 (query)                            2_381.13       277.08     2_658.21       0.9832          1.0004            1.0000        18.09
+HnswSAQ-m16-b4-ef120 (query)                           2_381.13       361.25     2_742.38       0.9863          1.0002            1.0000        18.09
+HnswSAQ-m16-b4 (self)                                  2_381.13    12_490.77    14_871.90       0.9916          1.0003            1.0000        18.09
+HnswSAQ-m16-b8-ef15 (query)                            2_408.66       183.05     2_591.71       0.9286          1.0035            1.0006        23.43
+HnswSAQ-m16-b8-ef30 (query)                            2_408.66       220.14     2_628.80       0.9737          1.0010            1.0000        23.43
+HnswSAQ-m16-b8-ef60 (query)                            2_408.66       293.00     2_701.66       0.9921          1.0003            1.0000        23.43
+HnswSAQ-m16-b8-ef120 (query)                           2_408.66       372.20     2_780.86       0.9958          1.0002            1.0000        23.43
+HnswSAQ-m16-b8 (self)                                  2_408.66    16_094.87    18_503.53       0.9946          1.0003            1.0000        23.43
+HnswSAQ-m32-b2-ef15 (query)                            2_416.14       151.29     2_567.43       0.9546          1.0015            1.0000        20.12
+HnswSAQ-m32-b2-ef30 (query)                            2_416.14       145.49     2_561.63       0.9768          1.0004            1.0000        20.12
+HnswSAQ-m32-b2-ef60 (query)                            2_416.14       182.42     2_598.56       0.9822          1.0001            1.0000        20.12
+HnswSAQ-m32-b2-ef120 (query)                           2_416.14       235.30     2_651.44       0.9830          1.0001            1.0000        20.12
+HnswSAQ-m32-b2 (self)                                  2_416.14     5_114.38     7_530.52       0.9955          1.0001            1.0000        20.12
+HnswSAQ-m32-b4-ef15 (query)                            2_513.84       218.59     2_732.44       0.9585          1.0013            1.0000        24.19
+HnswSAQ-m32-b4-ef30 (query)                            2_513.84       256.63     2_770.47       0.9805          1.0004            1.0000        24.19
+HnswSAQ-m32-b4-ef60 (query)                            2_513.84       325.44     2_839.29       0.9860          1.0001            1.0000        24.19
+HnswSAQ-m32-b4-ef120 (query)                           2_513.84       401.87     2_915.72       0.9869          1.0001            1.0000        24.19
+HnswSAQ-m32-b4 (self)                                  2_513.84    15_484.63    17_998.47       0.9946          1.0001            1.0000        24.19
+HnswSAQ-m32-b8-ef15 (query)                            2_498.97       210.57     2_709.54       0.9640          1.0013            1.0000        29.53
+HnswSAQ-m32-b8-ef30 (query)                            2_498.97       256.41     2_755.38       0.9892          1.0003            1.0000        29.53
+HnswSAQ-m32-b8-ef60 (query)                            2_498.97       323.44     2_822.41       0.9956          1.0001            1.0000        29.53
+HnswSAQ-m32-b8-ef120 (query)                           2_498.97       401.03     2_900.00       0.9965          1.0000            1.0000        29.53
+HnswSAQ-m32-b8 (self)                                  2_498.97    20_072.62    22_571.60       0.9979          1.0001            1.0000        29.53
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Lowrank data - 768 dimensions</b>:</summary>
+</br>
+<pre><code>
+ann-search-rs 0.14.0 (commit py-v0.7.2-32-g37a0158), run on 2026-12-04
+=====================================================================================================================================================
+Benchmark: 50k samples, 768D - SAQ (exhaustive, IVF and HNSW)
+=====================================================================================================================================================
+Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Exhaustive (query)                                       100.53     1_948.58     2_049.12       1.0000          1.0000            1.0000       146.48
+Exhaustive (self)                                        100.53     6_609.92     6_710.46       1.0000          1.0000            1.0000       146.48
+ExhaustiveSAQ-b2-rf0 (query)                             710.95     1_205.96     1_916.91       0.9792          1.0001            1.0000        13.77
+ExhaustiveSAQ-b2-rf10 (query)                            710.95     1_642.34     2_353.29       1.0000          1.0000            1.0000        13.77
+ExhaustiveSAQ-b2-rf20 (query)                            710.95     1_990.63     2_701.58       1.0000          1.0000            1.0000        13.77
+ExhaustiveSAQ-b2 (self)                                  710.95     5_312.14     6_023.09       1.0000          1.0000            1.0000        13.77
+ExhaustiveSAQ-b4-rf0 (query)                             726.95     1_038.42     1_765.37       0.9794          1.0000            1.0000        14.75
+ExhaustiveSAQ-b4-rf10 (query)                            726.95     1_504.80     2_231.75       1.0000          1.0000            1.0000        14.75
+ExhaustiveSAQ-b4-rf20 (query)                            726.95     1_869.08     2_596.04       1.0000          1.0000            1.0000        14.75
+ExhaustiveSAQ-b4 (self)                                  726.95     4_927.89     5_654.84       1.0000          1.0000            1.0000        14.75
+ExhaustiveSAQ-b8-rf0 (query)                             828.58     1_597.69     2_426.27       0.9833          1.0000            1.0000        26.39
+ExhaustiveSAQ-b8-rf10 (query)                            828.58     2_290.35     3_118.94       1.0000          1.0000            1.0000        26.39
+ExhaustiveSAQ-b8-rf20 (query)                            828.58     2_902.47     3_731.05       1.0000          1.0000            1.0000        26.39
+ExhaustiveSAQ-b8 (self)                                  828.58     7_560.05     8_388.63       1.0000          1.0000            1.0000        26.39
+IVF-SAQ-nl223-b2-np11-rf0 (query)                      1_015.13       438.25     1_453.37       0.9783          1.0003            1.0000        16.19
+IVF-SAQ-nl223-b2-np11-rf10 (query)                     1_015.13       622.96     1_638.08       0.9996          1.0000            1.0000        16.19
+IVF-SAQ-nl223-b2-np11-rf20 (query)                     1_015.13       775.43     1_790.56       1.0000          1.0000            1.0000        16.19
+IVF-SAQ-nl223-b2-np14-rf0 (query)                      1_015.13       431.32     1_446.45       0.9783          1.0003            1.0000        16.19
+IVF-SAQ-nl223-b2-np14-rf10 (query)                     1_015.13       616.03     1_631.16       0.9996          1.0000            1.0000        16.19
+IVF-SAQ-nl223-b2-np14-rf20 (query)                     1_015.13       775.04     1_790.17       1.0000          1.0000            1.0000        16.19
+IVF-SAQ-nl223-b2-np21-rf0 (query)                      1_015.13       422.26     1_437.38       0.9783          1.0003            1.0000        16.19
+IVF-SAQ-nl223-b2-np21-rf10 (query)                     1_015.13       628.05     1_643.18       0.9996          1.0000            1.0000        16.19
+IVF-SAQ-nl223-b2-np21-rf20 (query)                     1_015.13       779.59     1_794.72       1.0000          1.0000            1.0000        16.19
+IVF-SAQ-nl223-b2 (self)                                1_015.13     1_993.69     3_008.81       0.9996          1.0000            1.0000        16.19
+IVF-SAQ-nl223-b4-np11-rf0 (query)                      1_012.39       387.18     1_399.57       0.9600          1.0009            1.0000        16.79
+IVF-SAQ-nl223-b4-np11-rf10 (query)                     1_012.39       608.83     1_621.22       0.9977          1.0000            1.0000        16.79
+IVF-SAQ-nl223-b4-np11-rf20 (query)                     1_012.39       752.35     1_764.74       0.9995          1.0000            1.0000        16.79
+IVF-SAQ-nl223-b4-np14-rf0 (query)                      1_012.39       391.57     1_403.96       0.9600          1.0009            1.0000        16.79
+IVF-SAQ-nl223-b4-np14-rf10 (query)                     1_012.39       598.62     1_611.02       0.9977          1.0000            1.0000        16.79
+IVF-SAQ-nl223-b4-np14-rf20 (query)                     1_012.39       746.88     1_759.28       0.9995          1.0000            1.0000        16.79
+IVF-SAQ-nl223-b4-np21-rf0 (query)                      1_012.39       394.13     1_406.53       0.9600          1.0009            1.0000        16.79
+IVF-SAQ-nl223-b4-np21-rf10 (query)                     1_012.39       606.77     1_619.17       0.9977          1.0000            1.0000        16.79
+IVF-SAQ-nl223-b4-np21-rf20 (query)                     1_012.39       763.05     1_775.44       0.9995          1.0000            1.0000        16.79
+IVF-SAQ-nl223-b4 (self)                                1_012.39     1_877.40     2_889.79       0.9973          1.0001            1.0000        16.79
+IVF-SAQ-nl223-b8-np11-rf0 (query)                      1_098.60       445.93     1_544.53       0.9644          1.0009            1.0000        29.08
+IVF-SAQ-nl223-b8-np11-rf10 (query)                     1_098.60       754.11     1_852.71       0.9975          1.0001            1.0000        29.08
+IVF-SAQ-nl223-b8-np11-rf20 (query)                     1_098.60       977.17     2_075.77       0.9994          1.0000            1.0000        29.08
+IVF-SAQ-nl223-b8-np14-rf0 (query)                      1_098.60       444.10     1_542.70       0.9644          1.0009            1.0000        29.08
+IVF-SAQ-nl223-b8-np14-rf10 (query)                     1_098.60       759.77     1_858.37       0.9975          1.0001            1.0000        29.08
+IVF-SAQ-nl223-b8-np14-rf20 (query)                     1_098.60       983.89     2_082.48       0.9994          1.0000            1.0000        29.08
+IVF-SAQ-nl223-b8-np21-rf0 (query)                      1_098.60       445.35     1_543.95       0.9644          1.0009            1.0000        29.08
+IVF-SAQ-nl223-b8-np21-rf10 (query)                     1_098.60       771.48     1_870.08       0.9975          1.0001            1.0000        29.08
+IVF-SAQ-nl223-b8-np21-rf20 (query)                     1_098.60       981.88     2_080.48       0.9994          1.0000            1.0000        29.08
+IVF-SAQ-nl223-b8 (self)                                1_098.60     2_399.27     3_497.87       0.9973          1.0001            1.0000        29.08
+HnswSAQ-m16-b2-ef15 (query)                            3_219.00       193.63     3_412.63       0.9020          1.3481            1.0010        19.19
+HnswSAQ-m16-b2-ef30 (query)                            3_219.00       218.87     3_437.87       0.9543          1.0026            1.0000        19.19
+HnswSAQ-m16-b2-ef60 (query)                            3_219.00       259.60     3_478.60       0.9785          1.0007            1.0000        19.19
+HnswSAQ-m16-b2-ef120 (query)                           3_219.00       318.33     3_537.33       0.9849          1.0003            1.0000        19.19
+HnswSAQ-m16-b2 (self)                                  3_219.00     7_421.28    10_640.28       0.9877          1.0007            1.0000        19.19
+HnswSAQ-m16-b4-ef15 (query)                            3_212.60       194.75     3_407.34       0.9024          1.0060            1.0010        20.56
+HnswSAQ-m16-b4-ef30 (query)                            3_212.60       216.28     3_428.88       0.9546          1.0024            1.0000        20.56
+HnswSAQ-m16-b4-ef60 (query)                            3_212.60       257.30     3_469.90       0.9789          1.0007            1.0000        20.56
+HnswSAQ-m16-b4-ef120 (query)                           3_212.60       315.27     3_527.86       0.9850          1.0003            1.0000        20.56
+HnswSAQ-m16-b4 (self)                                  3_212.60     8_977.48    12_190.08       0.9889          1.0007            1.0000        20.56
+HnswSAQ-m16-b8-ef15 (query)                            3_625.48       357.61     3_983.09       0.9052          1.0070            1.0010        34.38
+HnswSAQ-m16-b8-ef30 (query)                            3_625.48       401.09     4_026.57       0.9607          1.0021            1.0000        34.38
+HnswSAQ-m16-b8-ef60 (query)                            3_625.48       492.77     4_118.25       0.9878          1.0008            1.0000        34.38
+HnswSAQ-m16-b8-ef120 (query)                           3_625.48       605.24     4_230.72       0.9955          1.0003            1.0000        34.38
+HnswSAQ-m16-b8 (self)                                  3_625.48    25_184.33    28_809.81       0.9904          1.0007            1.0000        34.38
+HnswSAQ-m32-b2-ef15 (query)                            3_256.69       219.53     3_476.22       0.9482          1.0020            1.0000        25.30
+HnswSAQ-m32-b2-ef30 (query)                            3_256.69       236.87     3_493.56       0.9756          1.0006            1.0000        25.30
+HnswSAQ-m32-b2-ef60 (query)                            3_256.69       280.83     3_537.52       0.9842          1.0002            1.0000        25.30
+HnswSAQ-m32-b2-ef120 (query)                           3_256.69       337.45     3_594.15       0.9858          1.0001            1.0000        25.30
+HnswSAQ-m32-b2 (self)                                  3_256.69     9_346.61    12_603.30       0.9936          1.0002            1.0000        25.30
+HnswSAQ-m32-b4-ef15 (query)                            3_260.35       212.85     3_473.20       0.9472          1.0024            1.0000        26.66
+HnswSAQ-m32-b4-ef30 (query)                            3_260.35       237.73     3_498.08       0.9756          1.0007            1.0000        26.66
+HnswSAQ-m32-b4-ef60 (query)                            3_260.35       278.08     3_538.43       0.9845          1.0002            1.0000        26.66
+HnswSAQ-m32-b4-ef120 (query)                           3_260.35       334.60     3_594.95       0.9861          1.0001            1.0000        26.66
+HnswSAQ-m32-b4 (self)                                  3_260.35    10_521.97    13_782.32       0.9950          1.0002            1.0000        26.66
+HnswSAQ-m32-b8-ef15 (query)                            3_853.33       385.79     4_239.11       0.9537          1.0317            1.0000        40.48
+HnswSAQ-m32-b8-ef30 (query)                            3_853.33       463.74     4_317.06       0.9850          1.0058            1.0000        40.48
+HnswSAQ-m32-b8-ef60 (query)                            3_853.33       558.14     4_411.47       0.9950          1.0002            1.0000        40.48
+HnswSAQ-m32-b8-ef120 (query)                           3_853.33       680.13     4_533.46       0.9968          1.0001            1.0000        40.48
+HnswSAQ-m32-b8 (self)                                  3_853.33    31_995.30    35_848.62       0.9968          1.0002            1.0000        40.48
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+</code></pre>
+</details>
+
+#### Cell embeddings data
+
+<details>
+<summary><b>Cell embedding data - 256 dimensions</b>:</summary>
+</br>
+<pre><code>
+ann-search-rs 0.14.0 (commit py-v0.7.2-32-g37a0158), run on 2026-12-04
+=====================================================================================================================================================
+Benchmark: 50k samples, 256D - SAQ (exhaustive, IVF and HNSW)
+=====================================================================================================================================================
+Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Exhaustive (query)                                        33.05       724.59       757.64       1.0000          1.0000            1.0000        48.83
+Exhaustive (self)                                         33.05     2_430.22     2_463.27       1.0000          1.0000            1.0000        48.83
+ExhaustiveSAQ-b2-rf0 (query)                             112.77       526.43       639.19       0.9940          1.0000            1.0000         4.41
+ExhaustiveSAQ-b2-rf10 (query)                            112.77       832.39       945.16       1.0000          1.0000            1.0000         4.41
+ExhaustiveSAQ-b2-rf20 (query)                            112.77     1_088.43     1_201.19       1.0000          1.0000            1.0000         4.41
+ExhaustiveSAQ-b2 (self)                                  112.77     2_823.80     2_936.56       1.0000          1.0000            1.0000         4.41
+ExhaustiveSAQ-b4-rf0 (query)                             123.51       739.93       863.43       0.9992          1.0000            1.0000         7.28
+ExhaustiveSAQ-b4-rf10 (query)                            123.51     1_151.31     1_274.82       1.0000          1.0000            1.0000         7.28
+ExhaustiveSAQ-b4-rf20 (query)                            123.51     1_471.22     1_594.73       1.0000          1.0000            1.0000         7.28
+ExhaustiveSAQ-b4 (self)                                  123.51     3_858.76     3_982.27       1.0000          1.0000            1.0000         7.28
+ExhaustiveSAQ-b8-rf0 (query)                             130.89       747.99       878.88       0.9998          1.0000            1.0000        13.38
+ExhaustiveSAQ-b8-rf10 (query)                            130.89     1_313.44     1_444.33       1.0000          1.0000            1.0000        13.38
+ExhaustiveSAQ-b8-rf20 (query)                            130.89     1_736.43     1_867.32       1.0000          1.0000            1.0000        13.38
+ExhaustiveSAQ-b8 (self)                                  130.89     4_396.09     4_526.98       1.0000          1.0000            1.0000        13.38
+IVF-SAQ-nl223-b2-np11-rf0 (query)                        217.35       106.76       324.11       0.9967          1.0001            1.0000         5.49
+IVF-SAQ-nl223-b2-np11-rf10 (query)                       217.35       239.58       456.94       0.9995          1.0001            1.0000         5.49
+IVF-SAQ-nl223-b2-np11-rf20 (query)                       217.35       335.44       552.79       0.9995          1.0001            1.0000         5.49
+IVF-SAQ-nl223-b2-np14-rf0 (query)                        217.35       110.08       327.44       0.9970          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np14-rf10 (query)                       217.35       249.22       466.57       0.9999          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np14-rf20 (query)                       217.35       348.58       565.93       0.9999          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np21-rf0 (query)                        217.35       120.13       337.48       0.9971          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np21-rf10 (query)                       217.35       253.65       471.00       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2-np21-rf20 (query)                       217.35       404.16       621.51       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b2 (self)                                  217.35       839.75     1_057.10       1.0000          1.0000            1.0000         5.49
+IVF-SAQ-nl223-b4-np11-rf0 (query)                        266.60       121.43       388.03       0.9988          1.0001            1.0000         8.82
+IVF-SAQ-nl223-b4-np11-rf10 (query)                       266.60       294.79       561.39       0.9995          1.0001            1.0000         8.82
+IVF-SAQ-nl223-b4-np11-rf20 (query)                       266.60       394.77       661.37       0.9995          1.0001            1.0000         8.82
+IVF-SAQ-nl223-b4-np14-rf0 (query)                        266.60       128.35       394.95       0.9992          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np14-rf10 (query)                       266.60       281.53       548.13       0.9999          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np14-rf20 (query)                       266.60       419.58       686.18       0.9999          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np21-rf0 (query)                        266.60       136.95       403.55       0.9993          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np21-rf10 (query)                       266.60       296.79       563.39       1.0000          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4-np21-rf20 (query)                       266.60       448.32       714.92       1.0000          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b4 (self)                                  266.60       973.12     1_239.72       1.0000          1.0000            1.0000         8.82
+IVF-SAQ-nl223-b8-np11-rf0 (query)                        274.19       126.86       401.05       0.9994          1.0001            1.0000        14.92
+IVF-SAQ-nl223-b8-np11-rf10 (query)                       274.19       320.32       594.51       0.9995          1.0001            1.0000        14.92
+IVF-SAQ-nl223-b8-np11-rf20 (query)                       274.19       459.80       733.99       0.9995          1.0001            1.0000        14.92
+IVF-SAQ-nl223-b8-np14-rf0 (query)                        274.19       139.39       413.58       0.9998          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np14-rf10 (query)                       274.19       328.15       602.34       0.9999          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np14-rf20 (query)                       274.19       479.98       754.17       0.9999          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np21-rf0 (query)                        274.19       152.07       426.26       0.9999          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np21-rf10 (query)                       274.19       343.39       617.58       1.0000          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8-np21-rf20 (query)                       274.19       499.34       773.53       1.0000          1.0000            1.0000        14.92
+IVF-SAQ-nl223-b8 (self)                                  274.19     1_130.36     1_404.55       1.0000          1.0000            1.0000        14.92
+HnswSAQ-m16-b2-ef15 (query)                            1_135.20        44.80     1_179.99       0.9941          1.0018            1.0000        11.15
+HnswSAQ-m16-b2-ef30 (query)                            1_135.20        53.45     1_188.64       0.9966          1.0014            1.0000        11.15
+HnswSAQ-m16-b2-ef60 (query)                            1_135.20        72.07     1_207.27       0.9968          1.0011            1.0000        11.15
+HnswSAQ-m16-b2-ef120 (query)                           1_135.20       106.08     1_241.28       0.9970          1.0004            1.0000        11.15
+HnswSAQ-m16-b2 (self)                                  1_135.20     1_706.71     2_841.91       0.9960          1.0014            1.0000        11.15
+HnswSAQ-m16-b4-ef15 (query)                            1_169.51        63.68     1_233.19       0.9917          1.0326            1.0000        14.33
+HnswSAQ-m16-b4-ef30 (query)                            1_169.51        86.61     1_256.12       0.9954          1.0249            1.0000        14.33
+HnswSAQ-m16-b4-ef60 (query)                            1_169.51       109.67     1_279.19       0.9970          1.0142            1.0000        14.33
+HnswSAQ-m16-b4-ef120 (query)                           1_169.51       158.60     1_328.11       0.9981          1.0061            1.0000        14.33
+HnswSAQ-m16-b4 (self)                                  1_169.51     4_303.84     5_473.35       0.9966          1.0142            1.0000        14.33
+HnswSAQ-m16-b8-ef15 (query)                            1_229.06        71.13     1_300.19       0.9942          1.0204            1.0000        20.44
+HnswSAQ-m16-b8-ef30 (query)                            1_229.06        90.60     1_319.66       0.9976          1.0131            1.0000        20.44
+HnswSAQ-m16-b8-ef60 (query)                            1_229.06       122.97     1_352.03       0.9983          1.0088            1.0000        20.44
+HnswSAQ-m16-b8-ef120 (query)                           1_229.06       183.72     1_412.77       0.9991          1.0037            1.0000        20.44
+HnswSAQ-m16-b8 (self)                                  1_229.06     6_309.63     7_538.69       0.9981          1.0091            1.0000        20.44
+HnswSAQ-m32-b2-ef15 (query)                            1_197.55        47.70     1_245.25       0.9950          1.0020            1.0000        17.25
+HnswSAQ-m32-b2-ef30 (query)                            1_197.55        57.77     1_255.32       0.9968          1.0012            1.0000        17.25
+HnswSAQ-m32-b2-ef60 (query)                            1_197.55        76.91     1_274.46       0.9969          1.0010            1.0000        17.25
+HnswSAQ-m32-b2-ef120 (query)                           1_197.55       114.36     1_311.92       0.9971          1.0002            1.0000        17.25
+HnswSAQ-m32-b2 (self)                                  1_197.55     1_995.12     3_192.67       0.9963          1.0006            1.0000        17.25
+HnswSAQ-m32-b4-ef15 (query)                            1_220.91        73.65     1_294.56       0.9972          1.0026            1.0000        20.44
+HnswSAQ-m32-b4-ef30 (query)                            1_220.91        90.17     1_311.08       0.9988          1.0020            1.0000        20.44
+HnswSAQ-m32-b4-ef60 (query)                            1_220.91       118.96     1_339.87       0.9991          1.0011            1.0000        20.44
+HnswSAQ-m32-b4-ef120 (query)                           1_220.91       172.66     1_393.57       0.9993          1.0004            1.0000        20.44
+HnswSAQ-m32-b4 (self)                                  1_220.91     4_992.11     6_213.02       0.9984          1.0027            1.0000        20.44
+HnswSAQ-m32-b8-ef15 (query)                            1_239.67        79.56     1_319.23       0.9972          1.0042            1.0000        26.54
+HnswSAQ-m32-b8-ef30 (query)                            1_239.67        97.66     1_337.33       0.9991          1.0032            1.0000        26.54
+HnswSAQ-m32-b8-ef60 (query)                            1_239.67       132.70     1_372.37       0.9996          1.0012            1.0000        26.54
+HnswSAQ-m32-b8-ef120 (query)                           1_239.67       194.74     1_434.40       0.9998          1.0001            1.0000        26.54
+HnswSAQ-m32-b8 (self)                                  1_239.67     7_313.10     8_552.77       0.9995          1.0016            1.0000        26.54
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Cell embedding data - 512 dimensions</b>:</summary>
+</br>
+<pre><code>
+ann-search-rs 0.14.0 (commit py-v0.7.2-32-g37a0158), run on 2026-12-04
+=====================================================================================================================================================
+Benchmark: 50k samples, 512D - SAQ (exhaustive, IVF and HNSW)
+=====================================================================================================================================================
+Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Exhaustive (query)                                        68.47     1_384.15     1_452.63       1.0000          1.0000            1.0000        97.66
+Exhaustive (self)                                         68.47     4_549.35     4_617.82       1.0000          1.0000            1.0000        97.66
+ExhaustiveSAQ-b2-rf0 (query)                             321.35       798.76     1_120.12       0.9992          1.0000            1.0000         8.72
+ExhaustiveSAQ-b2-rf10 (query)                            321.35     1_291.89     1_613.25       1.0000          1.0000            1.0000         8.72
+ExhaustiveSAQ-b2-rf20 (query)                            321.35     1_606.17     1_927.52       1.0000          1.0000            1.0000         8.72
+ExhaustiveSAQ-b2 (self)                                  321.35     4_158.18     4_479.54       1.0000          1.0000            1.0000         8.72
+ExhaustiveSAQ-b4-rf0 (query)                             381.84     1_117.22     1_499.06       0.9996          1.0000            1.0000        14.57
+ExhaustiveSAQ-b4-rf10 (query)                            381.84     1_833.49     2_215.34       1.0000          1.0000            1.0000        14.57
+ExhaustiveSAQ-b4-rf20 (query)                            381.84     2_439.11     2_820.95       1.0000          1.0000            1.0000        14.57
+ExhaustiveSAQ-b4 (self)                                  381.84     6_050.68     6_432.52       1.0000          1.0000            1.0000        14.57
+ExhaustiveSAQ-b8-rf0 (query)                             400.21       948.16     1_348.37       0.9997          1.0000            1.0000        26.58
+ExhaustiveSAQ-b8-rf10 (query)                            400.21     1_747.29     2_147.49       1.0000          1.0000            1.0000        26.58
+ExhaustiveSAQ-b8-rf20 (query)                            400.21     2_325.21     2_725.42       1.0000          1.0000            1.0000        26.58
+ExhaustiveSAQ-b8 (self)                                  400.21     5_723.80     6_124.01       1.0000          1.0000            1.0000        26.58
+IVF-SAQ-nl223-b2-np11-rf0 (query)                        508.59       223.66       732.25       0.9989          1.0001            1.0000        10.71
+IVF-SAQ-nl223-b2-np11-rf10 (query)                       508.59       388.62       897.21       0.9997          1.0001            1.0000        10.71
+IVF-SAQ-nl223-b2-np11-rf20 (query)                       508.59       547.09     1_055.68       0.9997          1.0001            1.0000        10.71
+IVF-SAQ-nl223-b2-np14-rf0 (query)                        508.59       233.56       742.15       0.9991          1.0000            1.0000        10.71
+IVF-SAQ-nl223-b2-np14-rf10 (query)                       508.59       394.14       902.73       0.9999          1.0000            1.0000        10.71
+IVF-SAQ-nl223-b2-np14-rf20 (query)                       508.59       569.57     1_078.16       0.9999          1.0000            1.0000        10.71
+IVF-SAQ-nl223-b2-np21-rf0 (query)                        508.59       238.96       747.55       0.9992          1.0000            1.0000        10.71
+IVF-SAQ-nl223-b2-np21-rf10 (query)                       508.59       418.58       927.17       1.0000          1.0000            1.0000        10.71
+IVF-SAQ-nl223-b2-np21-rf20 (query)                       508.59       578.10     1_086.69       1.0000          1.0000            1.0000        10.71
+IVF-SAQ-nl223-b2 (self)                                  508.59     1_318.36     1_826.95       1.0000          1.0000            1.0000        10.71
+IVF-SAQ-nl223-b4-np11-rf0 (query)                        572.35       252.12       824.47       0.9994          1.0001            1.0000        17.08
+IVF-SAQ-nl223-b4-np11-rf10 (query)                       572.35       497.69     1_070.04       0.9997          1.0001            1.0000        17.08
+IVF-SAQ-nl223-b4-np11-rf20 (query)                       572.35       686.60     1_258.95       0.9997          1.0001            1.0000        17.08
+IVF-SAQ-nl223-b4-np14-rf0 (query)                        572.35       257.13       829.48       0.9996          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b4-np14-rf10 (query)                       572.35       496.76     1_069.11       0.9999          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b4-np14-rf20 (query)                       572.35       701.22     1_273.58       0.9999          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b4-np21-rf0 (query)                        572.35       267.78       840.13       0.9997          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b4-np21-rf10 (query)                       572.35       513.86     1_086.21       1.0000          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b4-np21-rf20 (query)                       572.35       728.63     1_300.98       1.0000          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b4 (self)                                  572.35     1_650.17     2_222.53       1.0000          1.0000            1.0000        17.08
+IVF-SAQ-nl223-b8-np11-rf0 (query)                        652.45       244.70       897.15       0.9996          1.0001            1.0000        28.70
+IVF-SAQ-nl223-b8-np11-rf10 (query)                       652.45       498.99     1_151.44       0.9997          1.0001            1.0000        28.70
+IVF-SAQ-nl223-b8-np11-rf20 (query)                       652.45       719.29     1_371.74       0.9997          1.0001            1.0000        28.70
+IVF-SAQ-nl223-b8-np14-rf0 (query)                        652.45       252.58       905.03       0.9998          1.0000            1.0000        28.70
+IVF-SAQ-nl223-b8-np14-rf10 (query)                       652.45       502.24     1_154.69       0.9999          1.0000            1.0000        28.70
+IVF-SAQ-nl223-b8-np14-rf20 (query)                       652.45       723.65     1_376.10       0.9999          1.0000            1.0000        28.70
+IVF-SAQ-nl223-b8-np21-rf0 (query)                        652.45       264.54       916.99       0.9999          1.0000            1.0000        28.70
+IVF-SAQ-nl223-b8-np21-rf10 (query)                       652.45       530.87     1_183.32       1.0000          1.0000            1.0000        28.70
+IVF-SAQ-nl223-b8-np21-rf20 (query)                       652.45       741.46     1_393.91       1.0000          1.0000            1.0000        28.70
+IVF-SAQ-nl223-b8 (self)                                  652.45     1_674.28     2_326.73       1.0000          1.0000            1.0000        28.70
+HnswSAQ-m16-b2-ef15 (query)                            2_159.00       137.12     2_296.12       0.9905          1.0715            1.0000        15.16
+HnswSAQ-m16-b2-ef30 (query)                            2_159.00       117.46     2_276.46       0.9943          1.0498            1.0000        15.16
+HnswSAQ-m16-b2-ef60 (query)                            2_159.00       142.25     2_301.25       0.9961          1.0299            1.0000        15.16
+HnswSAQ-m16-b2-ef120 (query)                           2_159.00       187.63     2_346.64       0.9973          1.0160            1.0000        15.16
+HnswSAQ-m16-b2 (self)                                  2_159.00     3_598.15     5_757.15       0.9956          1.0313            1.0000        15.16
+HnswSAQ-m16-b4-ef15 (query)                            2_286.04       139.95     2_425.99       0.9930          1.0522            1.0000        21.72
+HnswSAQ-m16-b4-ef30 (query)                            2_286.04       156.77     2_442.81       0.9966          1.0354            1.0000        21.72
+HnswSAQ-m16-b4-ef60 (query)                            2_286.04       195.35     2_481.38       0.9979          1.0181            1.0000        21.72
+HnswSAQ-m16-b4-ef120 (query)                           2_286.04       260.22     2_546.26       0.9987          1.0078            1.0000        21.72
+HnswSAQ-m16-b4 (self)                                  2_286.04     7_478.13     9_764.16       0.9978          1.0163            1.0000        21.72
+HnswSAQ-m16-b8-ef15 (query)                            2_312.70       169.79     2_482.49       0.9880          1.1203            1.0000        34.11
+HnswSAQ-m16-b8-ef30 (query)                            2_312.70       185.86     2_498.56       0.9927          1.0841            1.0000        34.11
+HnswSAQ-m16-b8-ef60 (query)                            2_312.70       223.60     2_536.30       0.9955          1.0487            1.0000        34.11
+HnswSAQ-m16-b8-ef120 (query)                           2_312.70       296.63     2_609.33       0.9979          1.0207            1.0000        34.11
+HnswSAQ-m16-b8 (self)                                  2_312.70    11_148.45    13_461.15       0.9952          1.0535            1.0000        34.11
+HnswSAQ-m32-b2-ef15 (query)                            2_277.28       114.27     2_391.56       0.9973          1.0003            1.0000        21.27
+HnswSAQ-m32-b2-ef30 (query)                            2_277.28       123.49     2_400.77       0.9990          1.0001            1.0000        21.27
+HnswSAQ-m32-b2-ef60 (query)                            2_277.28       148.61     2_425.89       0.9992          1.0000            1.0000        21.27
+HnswSAQ-m32-b2-ef120 (query)                           2_277.28       194.44     2_471.72       0.9992          1.0000            1.0000        21.27
+HnswSAQ-m32-b2 (self)                                  2_277.28     3_821.20     6_098.48       0.9988          1.0000            1.0000        21.27
+HnswSAQ-m32-b4-ef15 (query)                            2_384.55       181.50     2_566.05       0.9979          1.0002            1.0000        27.82
+HnswSAQ-m32-b4-ef30 (query)                            2_384.55       169.78     2_554.33       0.9996          1.0000            1.0000        27.82
+HnswSAQ-m32-b4-ef60 (query)                            2_384.55       209.26     2_593.81       0.9997          1.0000            1.0000        27.82
+HnswSAQ-m32-b4-ef120 (query)                           2_384.55       276.53     2_661.08       0.9997          1.0000            1.0000        27.82
+HnswSAQ-m32-b4 (self)                                  2_384.55     8_698.10    11_082.66       0.9995          1.0001            1.0000        27.82
+HnswSAQ-m32-b8-ef15 (query)                            2_447.88       170.16     2_618.05       0.9980          1.0004            1.0000        40.21
+HnswSAQ-m32-b8-ef30 (query)                            2_447.88       193.29     2_641.18       0.9998          1.0000            1.0000        40.21
+HnswSAQ-m32-b8-ef60 (query)                            2_447.88       234.57     2_682.46       0.9999          1.0000            1.0000        40.21
+HnswSAQ-m32-b8-ef120 (query)                           2_447.88       310.02     2_757.91       0.9999          1.0000            1.0000        40.21
+HnswSAQ-m32-b8 (self)                                  2_447.88    12_774.87    15_222.75       0.9999          1.0001            1.0000        40.21
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>Cell embedding data - 768 dimensions</b>:</summary>
+</br>
+<pre><code>
+ann-search-rs 0.14.0 (commit py-v0.7.2-32-g37a0158), run on 2026-12-04
+=====================================================================================================================================================
+Benchmark: 50k samples, 768D - SAQ (exhaustive, IVF and HNSW)
+=====================================================================================================================================================
+Method                                               Build (ms)   Query (ms)   Total (ms)     Recall@k Mean dist ratio Median dist ratio    Size (MB)
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+Exhaustive (query)                                       100.15     1_945.19     2_045.34       1.0000          1.0000            1.0000       146.48
+Exhaustive (self)                                        100.15     6_578.90     6_679.05       1.0000          1.0000            1.0000       146.48
+ExhaustiveSAQ-b2-rf0 (query)                             759.12     1_112.77     1_871.89       0.9991          1.0000            1.0000        14.15
+ExhaustiveSAQ-b2-rf10 (query)                            759.12     1_765.86     2_524.97       1.0000          1.0000            1.0000        14.15
+ExhaustiveSAQ-b2-rf20 (query)                            759.12     2_222.32     2_981.44       1.0000          1.0000            1.0000        14.15
+ExhaustiveSAQ-b2 (self)                                  759.12     5_830.92     6_590.03       1.0000          1.0000            1.0000        14.15
+ExhaustiveSAQ-b4-rf0 (query)                             869.61     1_169.81     2_039.42       0.9996          1.0000            1.0000        22.86
+ExhaustiveSAQ-b4-rf10 (query)                            869.61     2_022.85     2_892.46       1.0000          1.0000            1.0000        22.86
+ExhaustiveSAQ-b4-rf20 (query)                            869.61     2_691.95     3_561.56       1.0000          1.0000            1.0000        22.86
+ExhaustiveSAQ-b4 (self)                                  869.61     6_697.09     7_566.70       1.0000          1.0000            1.0000        22.86
+ExhaustiveSAQ-b8-rf0 (query)                             714.48     1_335.59     2_050.06       0.9998          1.0000            1.0000        40.61
+ExhaustiveSAQ-b8-rf10 (query)                            714.48     2_408.63     3_123.11       1.0000          1.0000            1.0000        40.61
+ExhaustiveSAQ-b8-rf20 (query)                            714.48     3_225.57     3_940.05       1.0000          1.0000            1.0000        40.61
+ExhaustiveSAQ-b8 (self)                                  714.48     7_964.46     8_678.94       1.0000          1.0000            1.0000        40.61
+IVF-SAQ-nl223-b2-np11-rf0 (query)                      1_045.73       391.47     1_437.20       0.9991          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b2-np11-rf10 (query)                     1_045.73       656.29     1_702.02       0.9999          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b2-np11-rf20 (query)                     1_045.73       811.82     1_857.55       0.9999          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b2-np14-rf0 (query)                      1_045.73       386.33     1_432.06       0.9992          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b2-np14-rf10 (query)                     1_045.73       608.35     1_654.08       1.0000          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b2-np14-rf20 (query)                     1_045.73       817.96     1_863.69       1.0000          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b2-np21-rf0 (query)                      1_045.73       399.66     1_445.39       0.9992          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b2-np21-rf10 (query)                     1_045.73       629.95     1_675.68       1.0000          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b2-np21-rf20 (query)                     1_045.73       871.40     1_917.13       1.0000          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b2 (self)                                1_045.73     2_012.87     3_058.60       1.0000          1.0000            1.0000        16.81
+IVF-SAQ-nl223-b4-np11-rf0 (query)                      1_163.68       393.21     1_556.89       0.9996          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b4-np11-rf10 (query)                     1_163.68       674.68     1_838.36       0.9999          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b4-np11-rf20 (query)                     1_163.68       899.18     2_062.86       0.9999          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b4-np14-rf0 (query)                      1_163.68       410.60     1_574.29       0.9997          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b4-np14-rf10 (query)                     1_163.68       668.41     1_832.09       1.0000          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b4-np14-rf20 (query)                     1_163.68       907.26     2_070.95       1.0000          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b4-np21-rf0 (query)                      1_163.68       415.61     1_579.30       0.9997          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b4-np21-rf10 (query)                     1_163.68       694.85     1_858.54       1.0000          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b4-np21-rf20 (query)                     1_163.68       938.04     2_101.72       1.0000          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b4 (self)                                1_163.68     2_231.09     3_394.78       1.0000          1.0000            1.0000        25.54
+IVF-SAQ-nl223-b8-np11-rf0 (query)                      1_005.26       407.20     1_412.46       0.9998          1.0000            1.0000        43.68
+IVF-SAQ-nl223-b8-np11-rf10 (query)                     1_005.26       722.19     1_727.45       0.9999          1.0000            1.0000        43.68
+IVF-SAQ-nl223-b8-np11-rf20 (query)                     1_005.26       971.78     1_977.04       0.9999          1.0000            1.0000        43.68
+IVF-SAQ-nl223-b8-np14-rf0 (query)                      1_005.26       417.90     1_423.17       0.9998          1.0000            1.0000        43.68
+IVF-SAQ-nl223-b8-np14-rf10 (query)                     1_005.26       733.44     1_738.71       1.0000          1.0000            1.0000        43.68
+IVF-SAQ-nl223-b8-np14-rf20 (query)                     1_005.26       984.93     1_990.19       1.0000          1.0000            1.0000        43.68
+IVF-SAQ-nl223-b8-np21-rf0 (query)                      1_005.26       438.58     1_443.84       0.9999          1.0000            1.0000        43.68
+IVF-SAQ-nl223-b8-np21-rf10 (query)                     1_005.26       755.81     1_761.07       1.0000          1.0000            1.0000        43.68
+IVF-SAQ-nl223-b8-np21-rf20 (query)                     1_005.26     1_025.18     2_030.44       1.0000          1.0000            1.0000        43.68
+IVF-SAQ-nl223-b8 (self)                                1_005.26     2_431.11     3_436.37       1.0000          1.0000            1.0000        43.68
+HnswSAQ-m16-b2-ef15 (query)                            3_182.02       268.59     3_450.61       0.9956          1.0125            1.0000        21.68
+HnswSAQ-m16-b2-ef30 (query)                            3_182.02       283.72     3_465.74       0.9982          1.0093            1.0000        21.68
+HnswSAQ-m16-b2-ef60 (query)                            3_182.02       324.56     3_506.58       0.9989          1.0037            1.0000        21.68
+HnswSAQ-m16-b2-ef120 (query)                           3_182.02       396.45     3_578.47       0.9990          1.0022            1.0000        21.68
+HnswSAQ-m16-b2 (self)                                  3_182.02     7_725.92    10_907.94       0.9982          1.0069            1.0000        21.68
+HnswSAQ-m16-b4-ef15 (query)                            3_318.96       287.97     3_606.93       0.9964          1.0060            1.0000        30.85
+HnswSAQ-m16-b4-ef30 (query)                            3_318.96       311.53     3_630.49       0.9990          1.0055            1.0000        30.85
+HnswSAQ-m16-b4-ef60 (query)                            3_318.96       353.23     3_672.19       0.9991          1.0055            1.0000        30.85
+HnswSAQ-m16-b4-ef120 (query)                           3_318.96       427.17     3_746.14       0.9993          1.0041            1.0000        30.85
+HnswSAQ-m16-b4 (self)                                  3_318.96    11_119.61    14_438.57       0.9991          1.0038            1.0000        30.85
+HnswSAQ-m16-b8-ef15 (query)                            3_292.25       261.12     3_553.37       0.9959          1.0176            1.0000        48.22
+HnswSAQ-m16-b8-ef30 (query)                            3_292.25       290.81     3_583.06       0.9983          1.0148            1.0000        48.22
+HnswSAQ-m16-b8-ef60 (query)                            3_292.25       340.64     3_632.89       0.9987          1.0119            1.0000        48.22
+HnswSAQ-m16-b8-ef120 (query)                           3_292.25       444.99     3_737.24       0.9991          1.0081            1.0000        48.22
+HnswSAQ-m16-b8 (self)                                  3_292.25    15_241.67    18_533.92       0.9987          1.0129            1.0000        48.22
+HnswSAQ-m32-b2-ef15 (query)                            3_311.95       308.61     3_620.56       0.9974          1.0011            1.0000        27.79
+HnswSAQ-m32-b2-ef30 (query)                            3_311.95       296.63     3_608.58       0.9989          1.0010            1.0000        27.79
+HnswSAQ-m32-b2-ef60 (query)                            3_311.95       341.57     3_653.52       0.9990          1.0010            1.0000        27.79
+HnswSAQ-m32-b2-ef120 (query)                           3_311.95       421.13     3_733.08       0.9990          1.0010            1.0000        27.79
+HnswSAQ-m32-b2 (self)                                  3_311.95     9_017.67    12_329.63       0.9986          1.0005            1.0000        27.79
+HnswSAQ-m32-b4-ef15 (query)                            3_429.26       302.60     3_731.86       0.9979          1.0010            1.0000        36.95
+HnswSAQ-m32-b4-ef30 (query)                            3_429.26       342.15     3_771.42       0.9995          1.0009            1.0000        36.95
+HnswSAQ-m32-b4-ef60 (query)                            3_429.26       367.15     3_796.42       0.9996          1.0009            1.0000        36.95
+HnswSAQ-m32-b4-ef120 (query)                           3_429.26       447.49     3_876.76       0.9996          1.0009            1.0000        36.95
+HnswSAQ-m32-b4 (self)                                  3_429.26    12_820.11    16_249.38       0.9996          1.0004            1.0000        36.95
+HnswSAQ-m32-b8-ef15 (query)                            3_279.74       282.32     3_562.06       0.9978          1.0011            1.0000        54.32
+HnswSAQ-m32-b8-ef30 (query)                            3_279.74       304.35     3_584.09       0.9996          1.0009            1.0000        54.32
+HnswSAQ-m32-b8-ef60 (query)                            3_279.74       357.92     3_637.66       0.9997          1.0009            1.0000        54.32
+HnswSAQ-m32-b8-ef120 (query)                           3_279.74       445.19     3_724.93       0.9997          1.0009            1.0000        54.32
+HnswSAQ-m32-b8 (self)                                  3_279.74    17_482.74    20_762.48       0.9998          1.0005            1.0000        54.32
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+</code></pre>
+</details>
+
 
 ### Runtime info
 
