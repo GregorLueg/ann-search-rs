@@ -60,6 +60,7 @@ index's.
 - [BF16 quantisation](#bf16-ivf-and-exhaustive)
 - [SQ8 quantisation](#sq8-ivf-and-exhaustive)
 - [HNSW on SQ8 codes](#hnsw-on-sq8-codes)
+- [ZoomSQ8 for big-N, low-D data](#zoomsq8-ivf-and-hnsw)
 - [Product quantisation](#product-quantisation-exhaustive-and-ivf)
 - [Optimised product quantisation](#optimised-product-quantisation-exhaustive-and-ivf)
 - [SOAR-PQ and SOAR-OPQ](#soar-pq-and-soar-opq)
@@ -306,6 +307,132 @@ Self is queried with `s=100`.
 </br>
 <pre><code>
 <!-- BENCH:hnsw_sq8u:cosine:cell:128 -->
+</code></pre>
+</details>
+
+### ZoomSQ8 (IVF and HNSW)
+
+Built for one job: **big-N, low-D**. Think a PCA or latent embedding of a few
+million cells in 32 to 64 dimensions, where you need the kNN graph and memory
+is what binds. Most of the quantisation literature targets 96 dimensions and
+up, where 4 bits per dimension is already 48 bytes and a rerank from disk is
+assumed. Down at 32 dimensions there's little to compress away, so every bit
+has to count.
+
+The SQ8 grid above spans the whole dataset, from one population to the next.
+Neighbours in a single-cell embedding differ by a tiny fraction of that span,
+so most of the byte goes on range nobody's local ranking ever uses. ZoomSQ8
+zooms the grid in on each k-means cell instead: codes are the residual to the
+cell's centroid, `u = round((x - mu_c) / s_c)`, with **one step size per
+cell**, set from the cell's own residual spread. The cell id comes free with
+the IVF layout. Vectors that don't fit their cell's grid are stored exactly as
+escapes rather than clipped (about 0.3% of them on Tahoe). Residuals inside a
+cell are close to white, so one step for every dimension is the right
+allocation, and spending more bits on the top PCs buys nothing measurable.
+
+Two indices wrap the codec. **IVF-ZoomSQ8** probes cells and scores the codes
+directly; batched queries and the self-kNN widen each cell's codes to `f32` and
+run them through one GEMM. **HNSW-ZoomSQ8** builds the graph on exact
+distances and walks it on the codes, optionally with the query rounded to `i16`
+(the `i16` rows). The grid runs each one next to its global-grid counterpart,
+IVF-SQ8 and HNSW-SQ8U, over the same cells, probes and `ef_search`, so the
+recall gap is the codec and nothing else.
+
+The case for it gets stronger with N. A global grid's range is fixed by the
+data, but cells shrink as `nlist` grows, so the zoomed step tracks the local
+density. On Tahoe, at a fixed ~490 points per cell, ZoomSQ8's recall stayed
+flat from 300k to 2.86M cells while global SQ8's fell; the gain grew from 1.9
+to 2.7 effective bits per dimension. On the full 2.86M self-kNN, IVF-ZoomSQ8
+reaches 0.969 recall against IVF-SQ8's 0.890 at nprobe 32, at 36 bytes per
+vector against 48. The [single-cell benchmark](benchmarks_single_cell.md) puts
+the ZoomSQ8 arms next to float IVF, HNSW and the GPU paths on the same data.
+
+What it won't do:
+
+- **Recall plateaus around 0.97** on Tahoe: nprobe 16 to 32 moves it by
+  0.001. The likely culprit is a true neighbour in the next cell being scored
+  on a different grid, which more probes don't fix. Need 0.99? Use float IVF.
+- **Past 64 dimensions** it was neither designed nor tested. At 128 and up,
+  RaBitQ and PQ are the compressors built for the job.
+- **The HNSW variant pays a full HNSW build** plus k-means. On a single-cell
+  self-kNN it's the IVF variant you want.
+
+**Tunable parameters:**
+
+- *Number of lists (nl)*: k-means cells, `sqrt(n)` as a default. More cells
+  means a tighter zoom, at the usual IVF probe cost.
+- *Number of probes (np)*: IVF only. As for IVF-SQ8.
+- *ef_search*: HNSW only. As for HNSW-SQ8U.
+- *i16 query*: HNSW only, set at build. Rounds the query into the cell's code
+  units so the walk stays in integers. Same recall on Tahoe, faster walk.
+
+#### With 32 dimensions
+
+<details>
+<summary><b>ZoomSQ8 - Euclidean (Gaussian)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:zoom_sq:euclidean:gaussian:32 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>ZoomSQ8 - Cosine (Gaussian)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:zoom_sq:cosine:gaussian:32 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>ZoomSQ8 - Euclidean (Correlated)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:zoom_sq:euclidean:correlated:32 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>ZoomSQ8 - Euclidean (LowRank)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:zoom_sq:euclidean:lowrank:32 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>ZoomSQ8 - Euclidean (NN embeddings)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:zoom_sq:euclidean:cell:32 -->
+</code></pre>
+</details>
+
+#### With 64 dimensions
+
+<details>
+<summary><b>ZoomSQ8 - Euclidean (Correlated)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:zoom_sq:euclidean:correlated:64 -->
+</code></pre>
+</details>
+
+---
+
+<details>
+<summary><b>ZoomSQ8 - Euclidean (NN embeddings)</b>:</summary>
+</br>
+<pre><code>
+<!-- BENCH:zoom_sq:euclidean:cell:64 -->
 </code></pre>
 </details>
 

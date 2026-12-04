@@ -384,6 +384,14 @@ case "$KIND" in
             "hnsw_sq8u:euclidean:cell:128|cargo run --example gridsearch_hnsw_quantised --release --features quantised -- --distance euclidean --data cell --dim 128"
             "hnsw_sq8u:cosine:cell:128|cargo run --example gridsearch_hnsw_quantised --release --features quantised -- --distance cosine --data cell --dim 128"
 
+            "zoom_sq:euclidean:gaussian:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean"
+            "zoom_sq:cosine:gaussian:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance cosine"
+            "zoom_sq:euclidean:correlated:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data correlated"
+            "zoom_sq:euclidean:lowrank:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data lowrank"
+            "zoom_sq:euclidean:cell:32|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data cell"
+            "zoom_sq:euclidean:correlated:64|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data correlated --dim 64"
+            "zoom_sq:euclidean:cell:64|cargo run --example gridsearch_zoom_sq --release --features quantised -- --distance euclidean --data cell --dim 64"
+
             "pq:euclidean:correlated:256:50000|cargo run --example gridsearch_pq --release --features quantised -- --data correlated --n-samples 50000 --dim 256"
             "pq:euclidean:lowrank:256:50000|cargo run --example gridsearch_pq --release --features quantised -- --data lowrank --n-samples 50000 --dim 256 --intrinsic-dim 32"
             "pq:euclidean:embedding:256:50000|cargo run --example gridsearch_pq --release --features quantised -- --data embedding --n-samples 50000 --dim 256"
