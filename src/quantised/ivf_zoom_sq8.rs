@@ -8,31 +8,87 @@
 //! codes from the same cell therefore compare as an exact integer distance
 //! times the cell's squared step.
 
-use faer::RowRef;
+use faer::{Accum, MatMut, MatRef, Par, RowRef};
 use rayon::prelude::*;
-use std::collections::BinaryHeap;
 use thousands::*;
 
 use crate::prelude::*;
 use crate::quantised::cell_scaled_quant::*;
+use crate::utils::gemm::gemm;
+use crate::utils::heap_structs::BoundedMaxHeap;
 use crate::utils::k_means_utils::*;
-use crate::utils::permute_rows_in_place;
 use crate::utils::verbosity::{BuildLog, QueryProgress};
+use crate::utils::{pack_knn_results, permute_rows_in_place};
 use std::time::Instant;
 
 /// One cell's encoded rows: codes and ids of the coded rows, then the exact
 /// vectors and ids of the escapes.
 type CellParts<T> = (Vec<i8>, Vec<u32>, Vec<T>, Vec<u32>);
 
-/// Squared distance between a query residual in code units and a code.
-#[inline]
-fn sq_dist_code<T: AnnSearchFloat>(qr: &[T], code: &[i8]) -> T {
-    let mut acc = T::zero();
-    for j in 0..qr.len() {
-        let d = qr[j] - T::from_i8(code[j]).unwrap();
-        acc += d * d;
+/// One block of the batched search: `(query index, original ids, distances)`.
+type BlockResult<T> = Vec<(u32, Vec<usize>, Vec<T>)>;
+
+////////////
+// Consts //
+////////////
+
+/// Code rows widened to `T` at a time on the per-query scan.
+const SCAN_TILE: usize = 64;
+
+/// Bounds on the queries per block of the batched search; see the IVF index.
+const MIN_QUERY_BLOCK: usize = 256;
+/// See [`MIN_QUERY_BLOCK`].
+const MAX_QUERY_BLOCK: usize = 4096;
+
+/// Fewest queries sharing a cell in a block before that cell is scored with a
+/// GEMM; smaller groups take the per-query scan.
+const GEMM_MIN_GROUP: usize = 8;
+
+/// Fewest queries for which [`IvfZoomSq8Index::query_batch`] takes the batched
+/// path.
+const BATCH_MIN_QUERIES: usize = 1024;
+
+/// Extra candidates kept per query on the batched path and rescored in the
+/// direct form, covering misranks of the `|a|^2 + |b|^2 - 2 a.b` expansion.
+const RERANK_EXTRA: usize = 8;
+
+/// Most queries of one cell group per GEMM.
+const GEMM_QUERY_TILE: usize = 256;
+
+/// Code rows per GEMM tile.
+const CELL_ROW_TILE: usize = 512;
+
+/// Per-thread scratch of the batched search: block queries, probe CSR,
+/// `(cell, query)` pairs, residual tile and norms, widened code tile and
+/// norms, GEMM output, and the per-query scan buffers.
+struct BatchScratch<T> {
+    q_block: Vec<T>,
+    probe_off: Vec<usize>,
+    probe_cells: Vec<usize>,
+    pairs: Vec<u64>,
+    q_tile: Vec<T>,
+    q_sq: Vec<T>,
+    w_tile: Vec<T>,
+    w_sq: Vec<T>,
+    d_tile: Vec<T>,
+    qr: Vec<T>,
+}
+
+impl<T> Default for BatchScratch<T> {
+    fn default() -> Self {
+        Self {
+            q_block: Vec::new(),
+            probe_off: Vec::new(),
+            probe_cells: Vec::new(),
+            pairs: Vec::new(),
+            q_tile: Vec::new(),
+            q_sq: Vec::new(),
+            w_tile: Vec::new(),
+            w_sq: Vec::new(),
+            d_tile: Vec::new(),
+            qr: Vec::new(),
+        }
     }
-    acc
 }
 
 /////////////////////
@@ -362,6 +418,229 @@ where
         self.query(&q, k, nprobe)
     }
 
+    /// Query a batch of vectors.
+    ///
+    /// From [`BATCH_MIN_QUERIES`] queries up, runs the cell-grouped batched
+    /// search, otherwise one [`IvfZoomSq8Index::query`] per query in parallel.
+    ///
+    /// ### Params
+    ///
+    /// * `queries` - Row-major queries, `nq * query_dim`
+    /// * `query_dim` - Query dimensionality, must match the index
+    /// * `k` - Number of neighbours to return
+    /// * `nprobe` - Number of cells to search. Defaults to `sqrt(nlist)`.
+    /// * `return_dist` - Whether to return distances
+    /// * `verbosity` - Prints start, progress and end at `Normal`
+    ///
+    /// ### Returns
+    ///
+    /// Tuple of `(knn_indices, optional distances)`, one row per query
+    pub fn query_batch(
+        &self,
+        queries: &[T],
+        query_dim: usize,
+        k: usize,
+        nprobe: Option<usize>,
+        return_dist: bool,
+        verbosity: Verbosity,
+    ) -> KnnOptionResult<T> {
+        self.check_dim(query_dim)?;
+        let dim = self.dim;
+        let nq = queries.len() / dim;
+        let progress = QueryProgress::new("IVF-ZoomSQ8 index", nq, false, verbosity);
+        let results = if nq >= BATCH_MIN_QUERIES {
+            let cosine = self.metric == Dist::Cosine;
+            let nprobe = self.resolve_nprobe(nprobe);
+            let kk = k.min(self.n);
+            let probes: Vec<Vec<usize>> = queries
+                .par_chunks_exact(dim)
+                .map_init(
+                    || vec![T::zero(); dim],
+                    |buf, q| {
+                        buf.copy_from_slice(q);
+                        if cosine {
+                            normalise_vector(buf);
+                        }
+                        self.probe(buf, nprobe, kk)
+                    },
+                )
+                .collect();
+            let mut order: Vec<u32> = (0..nq as u32).collect();
+            order.par_sort_by_key(|&i| probes[i as usize][0]);
+            self.search_batched(
+                &order,
+                |i, out| {
+                    out.copy_from_slice(&queries[i * dim..(i + 1) * dim]);
+                    if cosine {
+                        normalise_vector(out);
+                    }
+                },
+                Some(&probes),
+                k,
+                nprobe,
+                &progress,
+            )
+        } else {
+            queries
+                .par_chunks_exact(dim)
+                .map(|q| {
+                    progress.tick();
+                    self.query(q, k, nprobe)
+                })
+                .collect::<Result<Vec<_>, AnnSearchErrors>>()?
+        };
+        progress.finish();
+        Ok(pack_knn_results(results, return_dist))
+    }
+
+    /// `nprobe` with its default applied, capped at `nlist`.
+    fn resolve_nprobe(&self, nprobe: Option<usize>) -> usize {
+        nprobe
+            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
+            .min(self.nlist)
+    }
+
+    /// Probed cells of a query, nearest first.
+    fn probe(&self, q: &[T], nprobe: usize, k: usize) -> Vec<usize> {
+        let mut cluster_scores = self.get_centroids_prenorm(q, nprobe);
+        select_probed_clusters(&mut cluster_scores, &self.offsets, nprobe, k)
+    }
+
+    /// Move a query into cell `c`'s code units.
+    ///
+    /// ### Params
+    ///
+    /// * `q` - Query in the index's space
+    /// * `c` - Cell
+    /// * `qr` - Receives `(q - mu_c) / s_c`
+    ///
+    /// ### Returns
+    ///
+    /// `s_c^2`, which turns a code-unit distance back into the index's space
+    #[inline]
+    fn residual(&self, q: &[T], c: usize, qr: &mut [T]) -> T {
+        let dim = self.dim;
+        let mu = &self.centroids[c * dim..(c + 1) * dim];
+        let step = self.quantiser.step(c);
+        let inv = T::one() / step;
+        for j in 0..dim {
+            qr[j] = (q[j] - mu[j]) * inv;
+        }
+        step * step
+    }
+
+    /// Widen code rows `[r0, r1)` into `out` as `T`, row-major.
+    #[inline]
+    fn widen(&self, r0: usize, r1: usize, out: &mut Vec<T>) {
+        out.clear();
+        out.extend(
+            self.codes[r0 * self.dim..r1 * self.dim]
+                .iter()
+                .map(|&c| T::from_i8(c).unwrap()),
+        );
+    }
+
+    /// Internal ids of cell `c`: coded rows are `lo..mid`, escapes `mid..hi`.
+    #[inline]
+    fn cell_bounds(&self, c: usize) -> (usize, usize, usize) {
+        (
+            self.offsets[c] as usize,
+            self.esc_begin[c] as usize,
+            self.offsets[c + 1] as usize,
+        )
+    }
+
+    /// Score every escape of cell `c` exactly into the heap.
+    #[inline]
+    fn scan_escapes(&self, c: usize, q: &[T], heap: &mut BoundedMaxHeap<T>) {
+        let dim = self.dim;
+        let (_, mid, hi) = self.cell_bounds(c);
+        let base = self.esc_prefix[c] as usize;
+        for id in mid..hi {
+            let at = (base + id - mid) * dim;
+            heap.push(T::euclidean_simd(q, &self.escapes[at..at + dim]), id);
+        }
+    }
+
+    /// Score every row of cell `c` against one query: the codes on widened
+    /// tiles, four rows at a time, then the escapes exactly.
+    ///
+    /// ### Params
+    ///
+    /// * `c` - Cell
+    /// * `q` - Query in the index's space
+    /// * `qr` - Scratch for the query residual, `dim` long
+    /// * `wide` - Scratch for the widened codes
+    /// * `heap` - Receives `(squared distance, internal id)`
+    fn scan_cell(
+        &self,
+        c: usize,
+        q: &[T],
+        qr: &mut [T],
+        wide: &mut Vec<T>,
+        heap: &mut BoundedMaxHeap<T>,
+    ) {
+        let dim = self.dim;
+        let step_sq = self.residual(q, c, qr);
+        let (lo, mid, _) = self.cell_bounds(c);
+        let shift = self.esc_prefix[c] as usize;
+        for t0 in (lo..mid).step_by(SCAN_TILE) {
+            let t1 = (t0 + SCAN_TILE).min(mid);
+            self.widen(t0 - shift, t1 - shift, wide);
+            let rows = t1 - t0;
+            let tail = rows / 4 * 4;
+            let row = |r: usize| &wide[r * dim..(r + 1) * dim];
+            for r in (0..tail).step_by(4) {
+                let d = T::euclidean_simd_batch_4(qr, [row(r), row(r + 1), row(r + 2), row(r + 3)]);
+                for o in 0..4 {
+                    heap.push(d[o] * step_sq, t0 + r + o);
+                }
+            }
+            for r in tail..rows {
+                heap.push(T::euclidean_simd(qr, row(r)) * step_sq, t0 + r);
+            }
+        }
+        self.scan_escapes(c, q, heap);
+    }
+
+    /// Distance from a query to one stored row in the direct form: the code
+    /// residual for a coded row, exact for an escape.
+    fn exact_dist(&self, q: &[T], id: usize, qr: &mut [T], wide: &mut Vec<T>) -> T {
+        let dim = self.dim;
+        let c = self.offsets.partition_point(|&o| o as usize <= id) - 1;
+        let (_, mid, _) = self.cell_bounds(c);
+        let shift = self.esc_prefix[c] as usize;
+        if id < mid {
+            let step_sq = self.residual(q, c, qr);
+            self.widen(id - shift, id - shift + 1, wide);
+            T::euclidean_simd(qr, wide) * step_sq
+        } else {
+            let at = (shift + id - mid) * dim;
+            T::euclidean_simd(q, &self.escapes[at..at + dim])
+        }
+    }
+
+    /// Sort a heap and map it to original ids and distances in the metric.
+    fn finish(&self, mut out: Vec<(T, usize)>) -> (Vec<usize>, Vec<T>) {
+        out.sort_unstable_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.cmp(&b.1))
+        });
+        let half = T::from_f64(0.5).unwrap();
+        out.into_iter()
+            .map(|(s, i)| {
+                // Unit rows: |a - b|^2 = 2 - 2 cos.
+                let d = if self.metric == Dist::Cosine {
+                    s * half
+                } else {
+                    s
+                };
+                (self.original_ids[i] as usize, d)
+            })
+            .unzip()
+    }
+
     /// Probe and scan for an already-normalised query.
     ///
     /// ### Params
@@ -374,65 +653,213 @@ where
     ///
     /// Tuple of `(original indices, distances)`, nearest first
     fn search(&self, q: &[T], k: usize, nprobe: Option<usize>) -> (Vec<usize>, Vec<T>) {
-        let dim = self.dim;
-        let nprobe = nprobe
-            .unwrap_or_else(|| ((self.nlist as f64).sqrt() as usize).max(1))
-            .min(self.nlist);
+        let nprobe = self.resolve_nprobe(nprobe);
         let k = k.min(self.n);
+        let mut heap = BoundedMaxHeap::new(k);
+        let mut qr = vec![T::zero(); self.dim];
+        let mut wide = Vec::with_capacity(SCAN_TILE * self.dim);
+        for c in self.probe(q, nprobe, k) {
+            self.scan_cell(c, q, &mut qr, &mut wide, &mut heap);
+        }
+        let out = heap
+            .dists()
+            .iter()
+            .copied()
+            .zip(heap.ids().iter().copied())
+            .collect();
+        self.finish(out)
+    }
 
-        let mut cluster_scores = self.get_centroids_prenorm(q, nprobe);
-        let probed = select_probed_clusters(&mut cluster_scores, &self.offsets, nprobe, k);
+    /// Batched search over queries supplied by index.
+    ///
+    /// Works through `order` in blocks. Within a block the `(cell, query)`
+    /// pairs are sorted by cell, so each probed cell is visited once. A cell
+    /// wanted by at least [`GEMM_MIN_GROUP`] queries is scored with GEMMs of
+    /// the queries' residuals in that cell's units against widened code tiles,
+    /// `|qr|^2 + |u|^2 - 2 qr.u`; smaller groups take the per-query scan.
+    /// Escapes are always scored exactly. [`RERANK_EXTRA`] candidates past `k`
+    /// are kept and rescored in the direct form before cutting to `k`.
+    ///
+    /// ### Params
+    ///
+    /// * `order` - Query indices, grouped so neighbours in the order share
+    ///   cells
+    /// * `fetch` - Writes query `i`, in the index's space, into the slice
+    /// * `probes` - Probed cells per query, or `None` to probe in the block
+    /// * `k` - Number of neighbours
+    /// * `nprobe` - Number of cells to search, already resolved
+    /// * `progress` - Ticked once per query
+    ///
+    /// ### Returns
+    ///
+    /// Per query index, `(original ids, distances)` nearest first
+    #[allow(clippy::too_many_arguments)]
+    fn search_batched(
+        &self,
+        order: &[u32],
+        fetch: impl Fn(usize, &mut [T]) + Sync,
+        probes: Option<&[Vec<usize>]>,
+        k: usize,
+        nprobe: usize,
+        progress: &QueryProgress,
+    ) -> Vec<(Vec<usize>, Vec<T>)> {
+        let dim = self.dim;
+        let nq = order.len();
+        let k = k.min(self.n);
+        let k_heap = (k + RERANK_EXTRA).min(self.n);
+        let two = T::one() + T::one();
+        let block_size =
+            (nq / rayon::current_num_threads().max(1)).clamp(MIN_QUERY_BLOCK, MAX_QUERY_BLOCK);
 
-        let mut heap: BinaryHeap<(OrderedFloat<T>, usize)> = BinaryHeap::with_capacity(k + 1);
-        let mut push = |s: T, id: usize| {
-            if heap.len() < k {
-                heap.push((OrderedFloat(s), id));
-            } else if s < heap.peek().unwrap().0 .0 {
-                heap.pop();
-                heap.push((OrderedFloat(s), id));
-            }
-        };
+        let block_results: Vec<BlockResult<T>> = order
+            .par_chunks(block_size)
+            .map_init(BatchScratch::<T>::default, |s, block| {
+                let nb = block.len();
+                s.q_block.resize(nb * dim, T::zero());
+                s.qr.resize(dim, T::zero());
+                for (bi, &qi) in block.iter().enumerate() {
+                    fetch(qi as usize, &mut s.q_block[bi * dim..(bi + 1) * dim]);
+                }
 
-        let mut qr = vec![T::zero(); dim];
-        for &c in &probed {
-            let mu = &self.centroids[c * dim..(c + 1) * dim];
-            let step = self.quantiser.step(c);
-            let inv = T::one() / step;
-            for j in 0..dim {
-                qr[j] = (q[j] - mu[j]) * inv;
-            }
-            let step_sq = step * step;
-            let (lo, mid, hi) = (
-                self.offsets[c] as usize,
-                self.esc_begin[c] as usize,
-                self.offsets[c + 1] as usize,
-            );
-            let code_base = lo - self.esc_prefix[c] as usize;
-            for id in lo..mid {
-                let at = (code_base + id - lo) * dim;
-                push(sq_dist_code(&qr, &self.codes[at..at + dim]) * step_sq, id);
-            }
-            let esc_base = self.esc_prefix[c] as usize;
-            for id in mid..hi {
-                let at = (esc_base + id - mid) * dim;
-                push(T::euclidean_simd(q, &self.escapes[at..at + dim]), id);
+                s.probe_off.clear();
+                s.probe_cells.clear();
+                s.probe_off.push(0);
+                for (bi, &qi) in block.iter().enumerate() {
+                    match probes {
+                        Some(p) => s.probe_cells.extend_from_slice(&p[qi as usize]),
+                        None => s.probe_cells.extend(self.probe(
+                            &s.q_block[bi * dim..(bi + 1) * dim],
+                            nprobe,
+                            k,
+                        )),
+                    }
+                    s.probe_off.push(s.probe_cells.len());
+                }
+
+                s.pairs.clear();
+                for bi in 0..nb {
+                    for &c in &s.probe_cells[s.probe_off[bi]..s.probe_off[bi + 1]] {
+                        s.pairs.push(((c as u64) << 32) | bi as u64);
+                    }
+                }
+                s.pairs.sort_unstable();
+
+                let mut heaps: Vec<BoundedMaxHeap<T>> =
+                    (0..nb).map(|_| BoundedMaxHeap::new(k_heap)).collect();
+
+                let mut g0 = 0;
+                while g0 < s.pairs.len() {
+                    let cell = (s.pairs[g0] >> 32) as usize;
+                    let mut g1 = g0 + 1;
+                    while g1 < s.pairs.len() && (s.pairs[g1] >> 32) as usize == cell {
+                        g1 += 1;
+                    }
+
+                    if g1 - g0 < GEMM_MIN_GROUP {
+                        for gi in g0..g1 {
+                            let bi = (s.pairs[gi] & 0xFFFF_FFFF) as usize;
+                            self.scan_cell(
+                                cell,
+                                &s.q_block[bi * dim..(bi + 1) * dim],
+                                &mut s.qr,
+                                &mut s.w_tile,
+                                &mut heaps[bi],
+                            );
+                        }
+                        g0 = g1;
+                        continue;
+                    }
+
+                    let (lo, mid, _) = self.cell_bounds(cell);
+                    let shift = self.esc_prefix[cell] as usize;
+                    for sub0 in (g0..g1).step_by(GEMM_QUERY_TILE) {
+                        let sub1 = (sub0 + GEMM_QUERY_TILE).min(g1);
+                        let g = sub1 - sub0;
+                        s.q_tile.resize(g * dim, T::zero());
+                        s.q_sq.clear();
+                        let mut step_sq = T::one();
+                        for gi in 0..g {
+                            let bi = (s.pairs[sub0 + gi] & 0xFFFF_FFFF) as usize;
+                            let row = &mut s.q_tile[gi * dim..(gi + 1) * dim];
+                            step_sq =
+                                self.residual(&s.q_block[bi * dim..(bi + 1) * dim], cell, row);
+                            s.q_sq.push(T::dot_simd(row, row));
+                        }
+                        let q_mat = MatRef::from_row_major_slice(&s.q_tile, g, dim);
+
+                        for r0 in (lo..mid).step_by(CELL_ROW_TILE) {
+                            let r1 = (r0 + CELL_ROW_TILE).min(mid);
+                            let rows = r1 - r0;
+                            self.widen(r0 - shift, r1 - shift, &mut s.w_tile);
+                            s.w_sq.clear();
+                            s.w_sq
+                                .extend(s.w_tile.chunks_exact(dim).map(|w| T::dot_simd(w, w)));
+                            s.d_tile.resize(g * rows, T::zero());
+                            gemm(
+                                MatMut::from_row_major_slice_mut(&mut s.d_tile, g, rows),
+                                Accum::Replace,
+                                q_mat,
+                                MatRef::from_row_major_slice(&s.w_tile, rows, dim).transpose(),
+                                T::one(),
+                                Par::Seq,
+                            );
+                            for gi in 0..g {
+                                let bi = (s.pairs[sub0 + gi] & 0xFFFF_FFFF) as usize;
+                                let heap = &mut heaps[bi];
+                                let qs = s.q_sq[gi];
+                                let dots = &s.d_tile[gi * rows..(gi + 1) * rows];
+                                for (j, &d) in dots.iter().enumerate() {
+                                    let dist = (qs + s.w_sq[j] - two * d) * step_sq;
+                                    if dist < heap.threshold() {
+                                        heap.push(dist, r0 + j);
+                                    }
+                                }
+                            }
+                        }
+                        for gi in sub0..sub1 {
+                            let bi = (s.pairs[gi] & 0xFFFF_FFFF) as usize;
+                            self.scan_escapes(
+                                cell,
+                                &s.q_block[bi * dim..(bi + 1) * dim],
+                                &mut heaps[bi],
+                            );
+                        }
+                    }
+                    g0 = g1;
+                }
+
+                block
+                    .iter()
+                    .zip(heaps)
+                    .enumerate()
+                    .map(|(bi, (&qi, heap))| {
+                        progress.tick();
+                        let q = &s.q_block[bi * dim..(bi + 1) * dim];
+                        let mut out: Vec<(T, usize)> = heap
+                            .ids()
+                            .iter()
+                            .map(|&id| (self.exact_dist(q, id, &mut s.qr, &mut s.w_tile), id))
+                            .collect();
+                        out.sort_unstable_by(|a, b| {
+                            a.0.partial_cmp(&b.0)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then(a.1.cmp(&b.1))
+                        });
+                        out.truncate(k);
+                        let (ids, dists) = self.finish(out);
+                        (qi, ids, dists)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut results = vec![(Vec::new(), Vec::new()); nq];
+        for block in block_results {
+            for (qi, ids, dists) in block {
+                results[qi as usize] = (ids, dists);
             }
         }
-
-        let mut out = heap.into_vec();
-        out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        let half = T::from_f64(0.5).unwrap();
-        out.into_iter()
-            .map(|(OrderedFloat(s), i)| {
-                // Unit rows: |a - b|^2 = 2 - 2 cos.
-                let d = if self.metric == Dist::Cosine {
-                    s * half
-                } else {
-                    s
-                };
-                (self.original_ids[i] as usize, d)
-            })
-            .unzip()
+        results
     }
 
     /// Reconstruct a stored vector: the decoded code, or the exact escape.
@@ -440,33 +867,28 @@ where
     /// ### Params
     ///
     /// * `id` - Internal id
-    ///
-    /// ### Returns
-    ///
-    /// The vector in the index's space
-    fn decode(&self, id: usize) -> Vec<T> {
+    /// * `out` - Receives the vector in the index's space
+    fn decode_into(&self, id: usize, out: &mut [T]) {
         let dim = self.dim;
         let c = self.offsets.partition_point(|&o| o as usize <= id) - 1;
-        let mut out = vec![T::zero(); dim];
         if id < self.esc_begin[c] as usize {
             let at = (id - self.esc_prefix[c] as usize) * dim;
             self.quantiser.decode_into(
                 &self.codes[at..at + dim],
                 &self.centroids[c * dim..(c + 1) * dim],
                 c,
-                &mut out,
+                out,
             );
         } else {
             let at = (self.esc_prefix[c] as usize + id - self.esc_begin[c] as usize) * dim;
             out.copy_from_slice(&self.escapes[at..at + dim]);
         }
-        out
     }
 
     /// Generate the kNN graph over the stored vectors.
     ///
-    /// Each stored vector is reconstructed and queried, so pairs within one
-    /// cell compare as exact code distances.
+    /// Each stored vector is reconstructed and queried through the batched
+    /// search, in cell order, so a block's queries share their probed cells.
     ///
     /// ### Params
     ///
@@ -486,19 +908,21 @@ where
         verbosity: Verbosity,
     ) -> (Vec<Vec<usize>>, Option<Vec<Vec<T>>>) {
         let progress = QueryProgress::new("IVF-ZoomSQ8 index", self.n, true, verbosity);
-        let results: Vec<(usize, Vec<usize>, Vec<T>)> = (0..self.n)
-            .into_par_iter()
-            .map(|i| {
-                progress.tick();
-                let (idx, d) = self.search(&self.decode(i), k, nprobe);
-                (self.original_ids[i] as usize, idx, d)
-            })
-            .collect();
+        let order: Vec<u32> = (0..self.n as u32).collect();
+        let results = self.search_batched(
+            &order,
+            |i, out| self.decode_into(i, out),
+            None,
+            k,
+            self.resolve_nprobe(nprobe),
+            &progress,
+        );
         progress.finish();
 
         let mut indices = vec![Vec::new(); self.n];
         let mut dists = return_dist.then(|| vec![Vec::new(); self.n]);
-        for (orig, idx, d) in results {
+        for (i, (idx, d)) in results.into_iter().enumerate() {
+            let orig = self.original_ids[i] as usize;
             indices[orig] = idx;
             if let Some(ref mut fd) = dists {
                 fd[orig] = d;
@@ -611,7 +1035,8 @@ mod tests {
         for i in 0..idx.n {
             let orig = idx.original_ids[i] as usize;
             let c = idx.offsets.partition_point(|&o| o as usize <= i) - 1;
-            let dec = idx.decode(i);
+            let mut dec = vec![0.0f32; 8];
+            idx.decode_into(i, &mut dec);
             let bound = if i < idx.esc_begin[c] as usize {
                 0.5 * idx.quantiser.step(c) * 1.001
             } else {

@@ -317,6 +317,11 @@ name = "profile_saq"
 path = "benches/profile_saq.rs"
 required-features = ["binary"]
 
+[[example]]
+name = "profile_zoom_sq"
+path = "benches/profile_zoom_sq.rs"
+required-features = ["quantised"]
+
 ##################
 # Other examples #
 ##################
