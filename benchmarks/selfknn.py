@@ -21,7 +21,7 @@ import numpy as np
 import polars as pl
 from beartype import beartype
 
-from bench import CACHE, LIBRARY_STYLE, MIB, REPO, footprint, run_info, run_info_line
+from bench import CACHE, MIB, REPO, footprint, run_info, run_info_line
 
 ###########
 # Globals #
@@ -436,43 +436,82 @@ def to_markdown(sweep: pl.DataFrame) -> str:
     return "\n".join(lines)
 
 
+# One colour per backend, fixed across panels, from the ltc "hat" palette
+# (validated for CVD and normal-vision separation against white). Every other
+# library shares a neutral grey: each panel holds at most one of them.
+BACKEND_STYLE: dict[str, tuple[str, str, str]] = {
+    "ann_search": ("CPU", "#852f88", "o"),
+    "ann_search_gpu": ("wgpu", "#17a769", "s"),
+    "ann_search_mlx": ("MLX", "#cd023d", "D"),
+}
+OTHER_STYLE: tuple[str, str] = ("#6e7480", "^")
+
+# Panel and display name per method; the order within a panel picks the line
+# style (solid, dashed, dotted).
+PANELS: dict[str, dict[str, str]] = {
+    "IVF": {
+        "ivf": "IVF",
+        "ivf_zoom_sq8": "IVF-ZoomSQ8",
+        "ivf_sq8": "IVF-SQ8",
+    },
+    "HNSW": {
+        "hnsw": "HNSW",
+        "hnsw_zoom_sq8": "HNSW-ZoomSQ8",
+        "hnsw_zoom_sq8_i16": "HNSW-ZoomSQ8 i16",
+        "hnsw_sq8u": "HNSW-SQ8U",
+    },
+    "PiPNN": {"pipnn": "PiPNN"},
+    "NN-Descent": {"nndescent": "NN-Descent", "nndescent_graph": "graph only"},
+}
+LINESTYLES: tuple[object, ...] = ("-", "--", ":", "-.")
+
+
 @beartype
 def plot(sweep: pl.DataFrame, out: Path) -> None:
-    """Recall against total time, one line per (library, method)."""
+    """Recall against total time, one panel per index family.
+
+    Colour and marker name the backend, line style the variant within a panel.
+    Methods outside `PANELS` (the exhaustive floor) are left to the table.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, ax = plt.subplots(figsize=(7.5, 4.5))
-    for (library, method), pts in sorted(
-        sweep.group_by("library", "method"), key=lambda g: g[0]
-    ):
-        pts = pts.sort("total_s")
-        colour, marker = LIBRARY_STYLE[library]
-        ax.plot(
-            pts["total_s"],
-            pts["recall"],
-            color=colour,
-            marker=marker,
-            linestyle={
-                "ivf": "-",
-                "hnsw": "--",
-                "nndescent": ":",
-                "nndescent_graph": (0, (5, 1, 1, 1)),
-                "pipnn": "-.",
-            }.get(method, "-"),
-            label=f"{library} {method}",
-        )
-    ax.set_xscale("log")
-    ax.set_xlabel("build + self-kNN, seconds (log)")
-    ax.set_ylabel(f"recall@{K}")
-    ax.grid(alpha=0.25, linewidth=0.6)
-    ax.spines[["top", "right"]].set_visible(False)
-    ax.legend(fontsize=7, frameon=False, loc="lower right")
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7.5), sharex=True, sharey=True)
+    for ax, (panel, methods) in zip(axes.flat, PANELS.items(), strict=True):
+        for (library, method), pts in sorted(
+            sweep.filter(pl.col("method").is_in(list(methods))).group_by(
+                "library", "method"
+            ),
+            key=lambda g: (list(methods).index(g[0][1]), g[0][0]),
+        ):
+            pts = pts.sort("total_s")
+            backend, colour, marker = BACKEND_STYLE.get(
+                library, (library, *OTHER_STYLE)
+            )
+            ax.plot(
+                pts["total_s"],
+                pts["recall"],
+                color=colour,
+                marker=marker,
+                markersize=6,
+                linewidth=1.6,
+                linestyle=LINESTYLES[list(methods).index(method)],
+                label=f"{backend} {methods[method]}",
+            )
+        ax.set_title(panel, fontsize=11, loc="left")
+        ax.set_xscale("log")
+        ax.grid(alpha=0.25, linewidth=0.6)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.legend(fontsize=8, frameon=False, loc="best")
+    for ax in axes[1]:
+        ax.set_xlabel("build + self-kNN, seconds (log)")
+    for ax in axes[:, 0]:
+        ax.set_ylabel(f"recall@{K}")
     fig.tight_layout()
     out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=130)
+    fig.savefig(out, dpi=150)
     plt.close(fig)
 
 

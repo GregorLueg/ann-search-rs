@@ -49,7 +49,8 @@ that.
   generators, including how to measure your own recall.
 - [Quantised](quantised.md) for the fifteen compressed indices, when memory is
   what's binding.
-- [GPU](gpu.md) for the three device-resident indices and what they cost you.
+- [GPU](gpu.md) for the device-resident indices, wgpu and MLX, and what they
+  cost you.
 - [Guide](guide.md) for metrics, padding, threads, persistence and the sharp
   edges.
 - [API reference](api/indices.md) for every parameter of every index, with what

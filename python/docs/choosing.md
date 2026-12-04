@@ -1,6 +1,6 @@
 # Choosing an index
 
-Twenty-seven indices is a lot of choice, and for any given problem most of them
+Thirty-seven indices is a lot of choice, and for any given problem most of them
 are the wrong answer. This page is the short version.
 
 ## Start here
@@ -30,7 +30,7 @@ Beyond that:
   of the approximate indices and the two knobs (`nlist`, `nprobe`) are easy to
   reason about.
 - **You have a GPU and n is large**: `CagraGpuIndex`. See [GPU](gpu.md).
-- **You need Manhattan**: that rules out twenty-five of them. See the table.
+- **You need Manhattan**: that rules out twenty-six of them. See the table.
 
 ## The table
 
@@ -53,6 +53,7 @@ Beyond that:
 | `ExhaustiveGpuIndex` | yes | none, on device | no | none, recall is 1 |
 | `IvfGpuIndex` | no | Voronoi cells, on device | no | `nprobe` |
 | `CagraGpuIndex` | no | CAGRA graph, on device | no | `beam_width` |
+| `PipnnGpuIndex` | no | PiPNN graph, beam-searched on device | no | `beam_width` |
 | `ExhaustiveBf16Index` | no | none, `bf16` storage | no | none |
 | `IvfBf16Index` | no | Voronoi cells, `bf16` storage | no | `nprobe` |
 | `ExhaustiveSq8Index` | no | none, 8-bit codes | no | none |

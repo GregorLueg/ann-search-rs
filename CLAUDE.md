@@ -27,8 +27,9 @@ cargo test --release --features quantised -- ivf_pq::tests::name_of_test --exact
 # Gridsearch examples (one per algorithm; feature-gated ones need the flag)
 # CPU:       annoy, balltree, hnsw, ivf, kd_forest, kmknn, lsh, nndescent, nsg,
 #            pipnn, rnn_descent, soar, vamana
-# quantised: bf16, sq8, pq, opq, soar_pq, soar_opq
-# binary:    binary, rabitq, tq
+# quantised: bf16, sq8, pq, opq, soar_pq, soar_opq, hnsw_quantised, zoom_sq
+# binary:    binary, rabitq, tq, store_encoding (rabitq_graphs and saq also
+#            need quantised)
 # gpu:       gpu, cagra, nsg_gpu, clustered_nndescent (plus the
 #            knn_comparison_gpu example)
 cargo run --example gridsearch_hnsw   --release
@@ -104,8 +105,11 @@ src/
                    #              pipnn, rnn_descent, soar, vamana
   quantised/       # bf16/sq8/pq/opq × (exhaustive, ivf) + soar_pq, soar_opq
                    # (IVF-PQ/OPQ with SOAR spilling) + shared k_means, quantisers and
-                   # pq_search (LUT and batched query kernels for all six PQ/OPQ indices)
-  binary/          # binary/rabitq/tq × (exhaustive, ivf) + binariser, vec_store, turboquant/
+                   # pq_search (LUT and batched query kernels for all six PQ/OPQ indices);
+                   # ZoomSQ8 (cell_scaled_quant, ivf_zoom_sq8, zoom_sq_codec);
+                   # hnsw_quantised/ (HNSW over a GraphCodec: SQ8U, ZoomSQ8, RaBitQ, SAQ)
+  binary/          # binary/rabitq/tq/saq × (exhaustive, ivf) + binariser, vec_store,
+                   # turboquant/, saq/, rabitq/, qg (quantised graph)
   gpu/             # exhaustive_gpu, ivf_gpu, nndescent_gpu, cagra_gpu_search,
                    # clustered_nndescent_gpu, forest_gpu, k_means_gpu,
                    # dist_gpu, topk_gpu
@@ -159,7 +163,8 @@ NSG is the exception: it builds from an existing kNN graph, so alongside `build_
 ### k-means and batched queries
 
 - Every IVF-family index trains with `KMeansTrainingParams` (CPU) or `KMeansGpuParams` (wgpu, MLX), whose `algorithm` is `KMeansAlgorithm::EMeans(EMeansParams)` by default; `Lloyd` is opt-in, and `iters` and balancing only apply to it. Both seed through `init`: k-means|| up to 200 centroids, random rows above. e-means revival only resets starved clusters, so it cannot repair a bad seed (one centroid across two blobs, two centroids in one).
-- `query_batch` on CPU IVF, kMkNN and all six PQ/OPQ indices (exhaustive, IVF, SOAR) takes a cell-grouped or tiled batched path from a minimum query count up and falls back to per-query search below it.
+- `query_batch` on CPU IVF, IVF-ZoomSQ8, kMkNN and all six PQ/OPQ indices (exhaustive, IVF, SOAR) takes a cell-grouped or tiled batched path from a minimum query count up and falls back to per-query search below it. IVF-ZoomSQ8 widens each i8 code tile to `T` and scores residual queries with the same f32 GEMM; its self-kNN always takes the batched path.
+- The GEMM output rows of the IVF, IVF-ZoomSQ8 and kMkNN batched paths go through `push_l2_from_dots` / `push_cosine_from_dots` in `utils/heap_structs.rs`. They test eight scores at a time against the heap threshold so the miss path vectorises, and are `#[inline(never)]` on purpose: inlined into the batched-search closure the loop compiled scalar. New batched paths should use them rather than a per-element `if dist < heap.threshold()` loop.
 - IVF and SOAR PQ/OPQ precompute a per-cell lookup-table term, `nlist * m * 256 * sizeof(T)` bytes, skipped above 256 MiB. It is rebuilt on load and not serialised.
 
 ### Validation harness

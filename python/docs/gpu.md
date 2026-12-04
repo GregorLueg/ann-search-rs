@@ -1,6 +1,6 @@
 # GPU
 
-Three more estimators. They ship in the ordinary wheel: there's no separate
+Four more estimators. They ship in the ordinary wheel: there's no separate
 package and no extra to ask for.
 
 | Class | What it is |
@@ -8,6 +8,7 @@ package and no extra to ask for.
 | `ExhaustiveGpuIndex` | Brute force on the device. Exact, and cheap ground truth. |
 | `IvfGpuIndex` | k-means and vectors both resident. Bounded by device memory. |
 | `CagraGpuIndex` | NN-Descent on device, pruned to a CAGRA graph, beam-searched. |
+| `PipnnGpuIndex` | PiPNN graph built on the CPU, beam-searched on the device. Thread-safe queries, unlike `CagraGpuIndex`. |
 
 ```python
 import ann_search as ann
@@ -49,7 +50,7 @@ float64 query against a float32 index is narrowed too, on every index. See the
 `serialise` feature, so `save`, `load` and pickle raise `NotImplementedError`.
 Rebuild instead.
 
-**No Manhattan**, on any of the three.
+**No Manhattan**, on any of the four.
 
 ## Thread safety
 
@@ -131,8 +132,8 @@ is untouched.
 
 On a Mac, wgpu leaves speed on the table. The Rust crate has a second backend
 that drives Metal through [MLX](https://github.com/ml-explore/mlx) instead, and
-three estimators mirror the GPU ones: `ExhaustiveMlxIndex`, `IvfMlxIndex` and
-`CagraMlxIndex`. Same recall, less time, on every step:
+four estimators mirror the GPU ones: `ExhaustiveMlxIndex`, `IvfMlxIndex`,
+`CagraMlxIndex` and `PipnnMlxIndex`. Same recall, less time, on every step:
 
 | 150k cells, k = 15 | 32 dims, wgpu | 32 dims, MLX | 128 dims, wgpu | 128 dims, MLX |
 | --- | ---: | ---: | ---: | ---: |

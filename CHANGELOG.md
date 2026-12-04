@@ -45,6 +45,8 @@ own changelog at [`python/CHANGELOG.md`](python/CHANGELOG.md).
   can differ at the same seed.
 - Faster HNSW-SQ8U build, via the same prefetch in the construction walk.
   Results are unchanged.
+- Faster batched queries and self-kNN on the IVF and kMkNN indices. Results
+  are unchanged.
 
 ## 0.13.2
 

@@ -45,6 +45,11 @@ included, computed in float64. `selfknn.py` downloads it on first use.
   128 with `max_beam_iters` at 3x the width.
 - **IVF** at `nlist = sqrt(n)` (ann-search CPU, wgpu and MLX, faiss
   `IndexIVFFlat`), self-query swept over `nprobe` 4 to 32.
+- **ZoomSQ8** (experimental, one byte per dimension): IVF-ZoomSQ8 at the IVF
+  settings, and HNSW-ZoomSQ8 at the HNSW settings with its codes on
+  `nlist = sqrt(n)` cells, once on the float query and once on the query
+  rounded to `i16` (`zoom_sq8_i16`). Its distances are the codec's estimate,
+  but recall is still scored against the exact ground truth.
 - **Exact** is the MLX exhaustive index, as the floor every approximate method
   has to beat on time.
 - **Timing:** one untimed warm-up on 5,000 random points per method (imports,
@@ -58,6 +63,10 @@ The fastest build plus self-kNN, in seconds, at which each method reaches the
 recall target. `n/a` means no point on its sweep got there.
 
 ![](figures/single_cell_self_knn.png)
+
+One panel per index family. Colour and marker are the backend (CPU, wgpu, MLX,
+grey for the other libraries), line style the variant within a panel. The MLX
+exhaustive floor is off this scale; it is in the table.
 
 <!-- BENCH:single_cell -->
 

@@ -45,6 +45,11 @@ included, computed in float64. `selfknn.py` downloads it on first use.
   128 with `max_beam_iters` at 3x the width.
 - **IVF** at `nlist = sqrt(n)` (ann-search CPU, wgpu and MLX, faiss
   `IndexIVFFlat`), self-query swept over `nprobe` 4 to 32.
+- **ZoomSQ8** (experimental, one byte per dimension): IVF-ZoomSQ8 at the IVF
+  settings, and HNSW-ZoomSQ8 at the HNSW settings with its codes on
+  `nlist = sqrt(n)` cells, once on the float query and once on the query
+  rounded to `i16` (`zoom_sq8_i16`). Its distances are the codec's estimate,
+  but recall is still scored against the exact ground truth.
 - **Exact** is the MLX exhaustive index, as the floor every approximate method
   has to beat on time.
 - **Timing:** one untimed warm-up on 5,000 random points per method (imports,
@@ -59,15 +64,20 @@ recall target. `n/a` means no point on its sweep got there.
 
 ![](figures/single_cell_self_knn.png)
 
+One panel per index family. Colour and marker are the backend (CPU, wgpu, MLX,
+grey for the other libraries), line style the variant within a panel. The MLX
+exhaustive floor is off this scale; it is in the table.
+
 | Method | Library | Peak (MiB) | Total (s) @ 0.90 | Total (s) @ 0.95 | Total (s) @ 0.99 |
 |---|---|---:|---:|---:|---:|
 | ivf | **ann_search_mlx** | 5,202 | 3.1 | 4.6 | 4.6 |
 | ivf | **ann_search_gpu** | 4,542 | 5.4 | 8.8 | 8.8 |
 | nndescent_graph | **ann_search_gpu** | 13,944 | 6.7 | 6.7 | 15.1 |
 | nndescent_graph | **ann_search_mlx** | 10,380 | 6.8 | 6.8 | 12.6 |
+| ivf_zoom_sq8 | **ann_search** | 1,271 | 7.0 | 7.8 | n/a |
 | nndescent | **ann_search_gpu** | 14,048 | 7.9 | 7.9 | 17.7 |
+| ivf | **ann_search** | 2,132 | 8.7 | 10.6 | 10.6 |
 | nndescent | **ann_search_mlx** | 11,081 | 9.0 | 9.0 | 17.7 |
-| ivf | **ann_search** | 1,950 | 10.3 | 13.6 | 13.6 |
 | pipnn | **ann_search_mlx** | 4,118 | 11.6 | 12.0 | 13.1 |
 | pipnn | **ann_search_gpu** | 8,471 | 12.1 | 12.2 | 13.2 |
 | pipnn | **ann_search** | 2,768 | 13.7 | 15.2 | 19.1 |
@@ -75,6 +85,8 @@ recall target. `n/a` means no point on its sweep got there.
 | nndescent | **ann_search** | 8,609 | 18.4 | 18.4 | 18.4 |
 | nndescent | pynndescent | 7,136 | 26.5 | 26.5 | 35.7 |
 | hnsw | **ann_search** | 1,875 | 39.8 | 44.6 | 70.7 |
+| hnsw_zoom_sq8 | **ann_search** | 1,756 | 40.8 | 52.7 | n/a |
+| hnsw_zoom_sq8_i16 | **ann_search** | 1,760 | 44.0 | 53.4 | n/a |
 | ivf | faiss | 3,168 | 54.3 | 72.5 | 114.1 |
 | hnsw | hnswlib | 2,280 | 55.9 | 63.0 | 98.2 |
 | exhaustive | **ann_search_mlx** | 6,013 | 1923.2 | 1923.2 | 1923.2 |
@@ -89,5 +101,5 @@ recall target. `n/a` means no point on its sweep got there.
 
 ### Runtime info
 
-*ann-search-rs 0.14.0 (commit py-v0.7.2-7-g53cf218-dirty), run on 2026-12-03 on Apple M1 Max. Runs span commits py-v0.7.2-20-g14eab34, py-v0.7.2-7-g53cf218-dirty. Compared against annoy 1.17.3, faiss-cpu 1.16.0, hnswlib 0.8.0, pynndescent 0.8.0, usearch 2.26.6.*
+*ann-search-rs 0.14.0 (commit py-v0.7.2-7-g53cf218-dirty), run on 2026-12-03 on Apple M1 Max. Runs span commits py-v0.7.2-41-ge6c4935-dirty, py-v0.7.2-7-g53cf218-dirty. Compared against annoy 1.17.3, faiss-cpu 1.16.0, hnswlib 0.8.0, pynndescent 0.8.0, usearch 2.26.6.*
 *All benchmarks were run on M1 Max MacBook Pro with 64 GB unified memory.*

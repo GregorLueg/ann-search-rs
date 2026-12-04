@@ -18,6 +18,8 @@ Requires `ann-search-rs` 0.14.0
   device memory budget, so results can differ at the same seed.
 - Faster CAGRA search on wgpu and MLX from `ann-search-rs` 0.14.0. Results can
   differ at the same seed.
+- Faster `IvfIndex` and `KmknnIndex` queries from `ann-search-rs` 0.14.0.
+  Results are unchanged.
 
 ## 0.7.2
 

@@ -117,7 +117,7 @@ when they land.
 
 ## GPU
 
-Three more estimators. They ship in the ordinary wheel: there's no separate
+Four more estimators. They ship in the ordinary wheel: there's no separate
 package and no extra to ask for.
 
 | Class | Notes |
@@ -125,6 +125,7 @@ package and no extra to ask for.
 | `ExhaustiveGpuIndex` | Brute force on the device. Exact, and cheap ground truth. |
 | `IvfGpuIndex` | k-means and vectors both resident. Bounded by device memory. |
 | `CagraGpuIndex` | NN-Descent on device, pruned to a CAGRA graph, beam-searched. |
+| `PipnnGpuIndex` | PiPNN graph built on the CPU, beam-searched on the device. Thread-safe queries, unlike `CagraGpuIndex`. |
 
 ```python
 import ann_search as ann
@@ -154,7 +155,7 @@ Three differences from the CPU estimators, all forced by the backend:
 - **No persistence.** These hold device buffers and sit outside the crate's
   `serialise` feature, so `save`, `load` and pickle raise `NotImplementedError`.
   Rebuild instead.
-- **No Manhattan**, on any of the three.
+- **No Manhattan**, on any of the four.
 
 A fitted `CagraGpuIndex` is also the one index here that is not safe to query
 from two threads at once: the beam search memoises its graph upload behind a
@@ -179,10 +180,10 @@ raises with an explanation. Everything on the CPU side is untouched.
 
 ### MLX on Apple Silicon (experimental)
 
-`ExhaustiveMlxIndex`, `IvfMlxIndex` and `CagraMlxIndex` run on Metal through
-MLX instead of wgpu. Same recall, faster at every step: on an M1 Max with 150k
-cell embeddings in 128 dimensions, exhaustive self-kNN goes 4.5 s to 1.2 s and
-CAGRA queries 132 ms to 43 ms. Full table in
+`ExhaustiveMlxIndex`, `IvfMlxIndex`, `CagraMlxIndex` and `PipnnMlxIndex` run on
+Metal through MLX instead of wgpu. Same recall, faster at every step: on an M1
+Max with 150k cell embeddings in 128 dimensions, exhaustive self-kNN goes 4.5 s
+to 1.2 s and CAGRA queries 132 ms to 43 ms. Full table in
 [GPU](docs/gpu.md#mlx-on-apple-silicon-experimental). Not in the wheel, since
 MLX's C API isn't on PyPI. Build from source:
 

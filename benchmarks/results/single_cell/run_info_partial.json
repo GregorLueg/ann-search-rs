@@ -1,7 +1,7 @@
 {
   "version": "0.14.0",
-  "commit": "py-v0.7.2-20-g14eab34",
-  "date": "2026-12-03",
+  "commit": "py-v0.7.2-41-ge6c4935-dirty",
+  "date": "2026-12-04",
   "cpu": "Apple M1 Max",
   "libraries": {
     "annoy": "1.17.3",
