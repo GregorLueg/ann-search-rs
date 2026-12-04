@@ -1,20 +1,20 @@
 [![PyPI](https://img.shields.io/pypi/v/ann-search.svg)](https://pypi.org/project/ann-search/)
-[![Docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://gregorlueg.github.io/ann-search-rs/api/indices/)
-[![CI](https://github.com/GregorLueg/ann-search-rs/actions/workflows/python-test.yml/badge.svg)](https://github.com/GregorLueg/ann-search-rs/actions/workflows/python-test.yml)
+[![Docs](https://img.shields.io/badge/docs-latest-blue.svg)](https://bixverse.github.io/ann-search-rs/api/indices/)
+[![CI](https://github.com/bixverse/ann-search-rs/actions/workflows/python-test.yml/badge.svg)](https://github.com/bixverse/ann-search-rs/actions/workflows/python-test.yml)
 
 # ann-search
 
-Python bindings for [`ann-search-rs`](https://github.com/GregorLueg/ann-search-rs):
+Python bindings for [`ann-search-rs`](https://github.com/bixverse/ann-search-rs):
 approximate nearest-neighbour search built for single-cell and computational
 biology workloads. The Rust crate does the work. This is a thin scikit-learn
 shaped layer over it.
 
-**Documentation: <https://gregorlueg.github.io/ann-search-rs/>**
+**Documentation: <https://bixverse.github.io/ann-search-rs/>**
 
 This package versions separately from the Rust crate. Changes here are in
-[`python/CHANGELOG.md`](https://github.com/GregorLueg/ann-search-rs/blob/main/python/CHANGELOG.md);
+[`python/CHANGELOG.md`](https://github.com/bixverse/ann-search-rs/blob/main/python/CHANGELOG.md);
 the crate's are in
-[`CHANGELOG.md`](https://github.com/GregorLueg/ann-search-rs/blob/main/CHANGELOG.md).
+[`CHANGELOG.md`](https://github.com/bixverse/ann-search-rs/blob/main/CHANGELOG.md).
 
 ## Install
 

@@ -1,7 +1,7 @@
 # ann-search
 
 Approximate nearest-neighbour search built for single-cell and computational
-biology workloads. The [Rust crate](https://github.com/GregorLueg/ann-search-rs)
+biology workloads. The [Rust crate](https://github.com/bixverse/ann-search-rs)
 does the work. This is a thin scikit-learn shaped layer over it.
 
 Thirty-seven indices, all behind the same four-method surface: fourteen on the
@@ -55,6 +55,6 @@ that.
   edges.
 - [API reference](api/indices.md) for every parameter of every index, with what
   each `None` default resolves to.
-- [Changelog](https://github.com/GregorLueg/ann-search-rs/blob/main/python/CHANGELOG.md)
+- [Changelog](https://github.com/bixverse/ann-search-rs/blob/main/python/CHANGELOG.md)
   for what changed in this package. It versions separately from the Rust crate,
   which keeps its own.

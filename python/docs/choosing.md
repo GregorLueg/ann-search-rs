@@ -237,11 +237,11 @@ None of the above tells you what recall you'll get on your data. The crate's
 benchmark tables sweep every index over four synthetic distributions with hard
 numbers for build time, query time, recall and index size:
 
-- [Standard indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_standard.md)
-- [kNN graph construction](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_knn_graph.md)
-- [GPU indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_gpu.md)
-- [Quantised indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_quantised.md)
-- [Binary and RaBitQ indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_binary.md)
+- [Standard indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_standard.md)
+- [kNN graph construction](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_knn_graph.md)
+- [GPU indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_gpu.md)
+- [Quantised indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_quantised.md)
+- [Binary and RaBitQ indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_binary.md)
 
 Those runs use the same generators and seeds as
 [`ann_search.datasets`](api/datasets.md), so a Python measurement and a

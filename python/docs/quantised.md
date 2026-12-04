@@ -221,5 +221,5 @@ them.
 The RaBitQ graphs have [their own tables][2], at 50k samples and 256 to 768
 dimensions.
 
-[1]: https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_quantised.md
-[2]: https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_binary.md#rabitq-graphs-qg-and-hnsw-rabitq
+[1]: https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_quantised.md
+[2]: https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_binary.md#rabitq-graphs-qg-and-hnsw-rabitq

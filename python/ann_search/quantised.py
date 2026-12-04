@@ -30,8 +30,8 @@ Measure the recall before committing to any of them. On the benchmark runs the
 codec cost is much larger than these classes used to admit, and it is worst on
 cosine. See the benchmark tables for [quantised][1] and [RaBitQ][2] numbers.
 
-[1]: https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_quantised.md
-[2]: https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_binary.md
+[1]: https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_quantised.md
+[2]: https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_binary.md
 """
 
 from __future__ import annotations

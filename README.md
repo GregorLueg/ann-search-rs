@@ -1,4 +1,4 @@
-[![CI](https://github.com/GregorLueg/ann-search-rs/actions/workflows/test.yml/badge.svg)](https://github.com/GregorLueg/ann-search-rs/actions/workflows/test.yml)
+[![CI](https://github.com/bixverse/ann-search-rs/actions/workflows/test.yml/badge.svg)](https://github.com/bixverse/ann-search-rs/actions/workflows/test.yml)
 [![Crates.io](https://img.shields.io/crates/v/ann-search-rs.svg)](https://crates.io/crates/ann-search-rs)
 [![docs.rs](https://img.shields.io/docsrs/ann-search-rs)](https://docs.rs/ann-search-rs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -16,7 +16,7 @@ where kNN graphs are everywhere, and grew into far more indices than originally
 planned. The algorithms are other people's great ideas; this is a Rust
 implementation of them. There is a Python wrapper on
 [PyPI](https://pypi.org/project/ann-search/) (`ann-search`), and changes live in
-the [CHANGELOG](https://github.com/GregorLueg/ann-search-rs/blob/main/CHANGELOG.md).
+the [CHANGELOG](https://github.com/bixverse/ann-search-rs/blob/main/CHANGELOG.md).
 
 ## What's in it
 
@@ -163,16 +163,16 @@ Callers that carry verbosity as an integer (R or Python bindings) can use
 
 Against hnswlib, faiss, annoy, pynndescent and usearch on Fashion-MNIST, SIFT
 and GloVe, compared at equal recall:
-[comparison](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_comparison.md).
+[comparison](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_comparison.md).
 
 Internal gridsearches, per feature:
 
-- [Standard CPU indices](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_standard.md)
-- [Quantised](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_quantised.md)
-- [Binary](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_binary.md)
-- [GPU (wgpu)](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_gpu.md)
-- [MLX](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_mlx.md)
-- [kNN graph generation](https://github.com/GregorLueg/ann-search-rs/blob/main/docs/benchmarks_knn_graph.md)
+- [Standard CPU indices](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_standard.md)
+- [Quantised](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_quantised.md)
+- [Binary](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_binary.md)
+- [GPU (wgpu)](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_gpu.md)
+- [MLX](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_mlx.md)
+- [kNN graph generation](https://github.com/bixverse/ann-search-rs/blob/main/docs/benchmarks_knn_graph.md)
 
 These run on four synthetic datasets from the `synthetic` feature: Gaussian
 clusters joined by bridges, correlated anisotropic clusters (separates OPQ from
@@ -250,3 +250,14 @@ GPU and MLX indices hold device buffers and cannot be saved. Rebuild them.
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
+
+---
+
+<p align="center">
+  <a href="https://github.com/bixverse">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/bixverse/.github/main/profile/assets/bixverse-dark.png">
+      <img alt="Part of bixverse" src="https://raw.githubusercontent.com/bixverse/.github/main/profile/assets/bixverse-light.png" width="240">
+    </picture>
+  </a>
+</p>
