@@ -93,6 +93,69 @@ impl<T> Default for BatchScratch<T> {
     }
 }
 
+/// Push one GEMM row of a cell tile into a query's heap.
+///
+/// Scores are `|qr|^2 + |u|^2 - 2 qr.u` in code units. Eight at a time are
+/// tested against the heap threshold, divided into code units, with a
+/// branch-free OR so the common all-miss chunk vectorises; only a chunk with a
+/// hit is pushed element by element.
+///
+/// ### Params
+///
+/// * `dots` - `qr.u` for each row of the tile
+/// * `w_sq` - `|u|^2` for each row of the tile
+/// * `q_sq` - `|qr|^2`
+/// * `step_sq` - `s_c^2`, from code units to the index's space
+/// * `r0` - Internal id of the tile's first row
+/// * `heap` - Receives `(squared distance, internal id)`
+// Kept out of line: inlined into the batched search's closure it compiled
+// to a slower loop.
+#[inline(never)]
+fn score_rows<T: AnnSearchFloat>(
+    dots: &[T],
+    w_sq: &[T],
+    q_sq: T,
+    step_sq: T,
+    r0: usize,
+    heap: &mut BoundedMaxHeap<T>,
+) {
+    const W: usize = 8;
+    let two = T::one() + T::one();
+    let inv = T::one() / step_sq;
+    let mut thr = heap.threshold() * inv;
+    let mut v = [T::zero(); W];
+    let w_sq = &w_sq[..dots.len()];
+    let full = dots.len() / W * W;
+    for (c, (d8, w8)) in dots
+        .as_chunks::<W>()
+        .0
+        .iter()
+        .zip(w_sq.as_chunks::<W>().0)
+        .enumerate()
+    {
+        let mut hit = false;
+        for o in 0..W {
+            v[o] = q_sq + w8[o] - two * d8[o];
+            hit |= v[o] < thr;
+        }
+        if hit {
+            for o in 0..W {
+                if v[o] < thr {
+                    heap.push(v[o] * step_sq, r0 + c * W + o);
+                    thr = heap.threshold() * inv;
+                }
+            }
+        }
+    }
+    for j in full..dots.len() {
+        let d = q_sq + w_sq[j] - two * dots[j];
+        if d < thr {
+            heap.push(d * step_sq, r0 + j);
+            thr = heap.threshold() * inv;
+        }
+    }
+}
+
 /////////////////////
 // IvfZoomSq8Index //
 /////////////////////
@@ -775,7 +838,6 @@ where
         let nq = order.len();
         let k = k.min(self.n);
         let k_heap = (k + RERANK_EXTRA).min(self.n);
-        let two = T::one() + T::one();
         let block_size =
             (nq / rayon::current_num_threads().max(1)).clamp(MIN_QUERY_BLOCK, MAX_QUERY_BLOCK);
         let c_sq = if probes.is_none() {
@@ -893,12 +955,7 @@ where
                                 let heap = &mut heaps[bi];
                                 let qs = s.q_sq[gi];
                                 let dots = &s.d_tile[gi * rows..(gi + 1) * rows];
-                                for (j, &d) in dots.iter().enumerate() {
-                                    let dist = (qs + s.w_sq[j] - two * d) * step_sq;
-                                    if dist < heap.threshold() {
-                                        heap.push(dist, r0 + j);
-                                    }
-                                }
+                                score_rows(dots, &s.w_sq, qs, step_sq, r0, heap);
                             }
                         }
                         for gi in sub0..sub1 {
