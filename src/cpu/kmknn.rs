@@ -11,6 +11,7 @@ use thousands::Separable;
 use crate::prelude::*;
 use crate::utils::dist::*;
 use crate::utils::gemm::gemm;
+use crate::utils::heap_structs::push_l2_from_dots;
 use crate::utils::k_means_utils::*;
 use crate::utils::verbosity::{BuildLog, QueryProgress};
 use crate::utils::*;
@@ -503,8 +504,7 @@ where
         let k = k.min(self.n);
         let k_heap = (k + RERANK_EXTRA).min(self.n);
         let n_seed = SEED_CELLS.min(nlist);
-        let two = T::one() + T::one();
-        let half = T::one() / two;
+        let half = T::from_f64(0.5).unwrap();
         let max_radius = self.max_cluster_radius_sq.sqrt();
         let radii: Vec<T> = self.cluster_radii_sq.iter().map(|r| r.sqrt()).collect();
 
@@ -599,14 +599,14 @@ where
                                 for (gi, &bi) in members.iter().enumerate() {
                                     let qn = q_sq[block[bi as usize] as usize];
                                     let heap = &mut heaps[bi as usize];
-                                    for (j, &d) in
-                                        d_tile[gi * rows..(gi + 1) * rows].iter().enumerate()
-                                    {
-                                        let dist = qn + x_sq[r0 + j] - two * d;
-                                        if dist < heap.threshold() {
-                                            heap.push(dist, r0 + j);
-                                        }
-                                    }
+                                    push_l2_from_dots(
+                                        &d_tile[gi * rows..(gi + 1) * rows],
+                                        &x_sq[r0..r1],
+                                        qn,
+                                        T::one(),
+                                        r0,
+                                        heap,
+                                    );
                                 }
                             }
                         };
